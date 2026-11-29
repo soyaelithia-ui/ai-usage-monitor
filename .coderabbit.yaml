@@ -1,3 +1,244 @@
 # yaml-language-server: $schema=https://www.coderabbit.ai/integrations/schema.v2.json
+# CodeRabbit completo para soyaelithia-ui/ai-usage-monitor: Panel Go + Svelte para observar consumo de agentes de IA.
+# Generado desde config validada; modo assertivo, dejar correr.
+language: es-ES
+tone_instructions: 'Responde en español neutro. Sé directo y conciso: problema, impacto y corrección concreta. Sin cumplidos
+  ni relleno.'
+early_access: true
 reviews:
-  profile: chill
+  profile: assertive
+  high_level_summary: true
+  high_level_summary_in_walkthrough: true
+  high_level_summary_instructions: 'Resume en español qué cambia, por qué y qué riesgo tiene. Separa los cambios
+
+    funcionales de los puramente cosméticos y menciona cualquier cambio en
+
+    contratos, rutas o variables de entorno.
+
+    '
+  review_status: true
+  review_info: true
+  review_details: true
+  review_progress: true
+  commit_status: true
+  fail_commit_status: false
+  collapse_walkthrough: false
+  changed_files_summary: true
+  sequence_diagrams: true
+  estimate_code_review_effort: true
+  assess_linked_issues: true
+  related_issues: true
+  related_prs: true
+  suggested_labels: true
+  auto_apply_labels: false
+  suggested_reviewers: true
+  in_progress_fortune: false
+  poem: false
+  enable_prompt_for_ai_agents: true
+  abort_on_close: true
+  disable_cache: false
+  merge_risk_instructions: 'Riesgo alto: internal/ (agregación de métricas, acceso a datos), cmd/, config/ y.web/.github/.
+    Riesgo bajo: docs y assets.'
+  security_risk_instructions: 'Riesgo de seguridad: secretos de API en logs o en el bundle web, endpoints sin autenticación
+    y consultas que expongan datos de uso entre usuarios.'
+  auto_approvals:
+    enabled: true
+    min_blocking_severity: major
+    max_merge_risk: low
+    max_security_risk: low
+    approve_on_skipped_review: false
+    allow_author_approval: false
+  slop_detection:
+    enabled: true
+    include_all_authors: true
+    label: posible-slop
+  auto_review:
+    enabled: true
+    drafts: true
+    auto_incremental_review: true
+    auto_pause_after_reviewed_commits: 8
+    base_branches:
+    - ^main$
+    - ^release/.*$
+    ignore_usernames:
+    - dependabot[bot]
+    - renovate[bot]
+  path_filters:
+  - '!**/vendor/**'
+  - '!**/node_modules/**'
+  - '!**/dist/**'
+  - '!**/build/**'
+  - '!**/*.apk'
+  - '!**/*.aab'
+  - '!**/*.jar'
+  - '!**/*.png'
+  - '!**/*.jpg'
+  - '!**/*.svg'
+  - '!**/*.ttf'
+  - '!**/*.otf'
+  - '!web/package-lock.json'
+  - '!docs/**/*.svg'
+  path_instructions:
+  - path: internal/**/*.go
+    instructions: Revisa agregación de métricas, concurrencia, manejo de errores de proveedores y que ningún token aparezca
+      en logs o respuestas.
+  - path: cmd/**/*.go
+    instructions: Valida flags, arranque del servidor, timeouts y cierre ordenado de recursos.
+  - path: web/src/**/*.{ts,svelte}
+    instructions: Revisa estado reactivo, manejo de errores de fetch, escape de datos y que no seincrustaran secretos en el
+      bundle.
+  - path: .github/workflows/**
+    instructions: 'Aplica actionlint y zizmor: permisos mínimos, actions fijadas y sin secretos en logs.'
+  - path: '{CONTRIBUTING.md,SECURITY.md,DESIGN.md}'
+    instructions: Comprueba que los procedimientos documentados sigan siendo válidos tras el cambio.
+  finishing_touches:
+    unit_tests:
+      enabled: true
+    simplify:
+      enabled: true
+    autofix:
+      enabled: true
+    fix_ci:
+      enabled: true
+    resolve_merge_conflict:
+      enabled: true
+    custom:
+    - name: auditar rutas absolutas
+      instructions: Recorre los archivos cambiados y elimina o parametriza cualquier ruta absoluta, nombre de usuario local
+        o referencia a ~/Projects. Usa rutas relativas al repositorio o variables de entorno con valor por defecto seguro.
+        No cambies la lógica de audio.
+    - name: tests de casos límite de audio
+      instructions: Para cada función cambiada en internal/audio o internal/library, añade un test focalizado con entrada
+        vacía, frame incompleto y archivo corrupto, usando el estilo de tests existente.
+    - name: documentar en español
+      instructions: Para cada función o tipo público modificado, añade o actualiza un docstring breve en español que explique
+        qué hace, qué devuelve y qué errores puede producir. No documentes código obvio y no cambies la lógica.
+  pre_merge_checks:
+    title:
+      mode: warning
+      requirements: 'Empieza con un imperativo en minúsculas (tipo: descripción), máximo 60 caracteres. Ejemplo: fix(contract):
+        remove hardcoded dev path.'
+    description:
+      mode: warning
+    issue_assessment:
+      mode: warning
+    custom_checks:
+    - name: Sin rutas de desarrollo filtradas
+      mode: warning
+      instructions: Falla si el diff introduce una ruta absoluta (/home/<usuario>, ~/Projects, /Users/, C:\) o un nombre de
+        usuario local en código, tests, docs o CI. Pasa si las rutas son relativas o parametrizadas.
+    - name: Cambios rompientes documentados
+      mode: warning
+      instructions: Falla si el diff cambia flags o esquema de configuración y la descripción del PR no incluye una sección
+        'Breaking Change'. Pasa si son cambios internos.
+    - name: Tests para cambios de comportamiento
+      mode: warning
+      instructions: Falla si el diff modifica internal/ o web/src/ sin tests nuevos o actualizados. Pasa si solo cambian docs,
+        assets o tests.
+    - name: Documentación actualizada
+      mode: warning
+      instructions: Falla si el diff cambia una API pública, un flag del CLI o un contrato y no actualiza su docstring o la
+        documentación correspondiente en español. Pasa si la documentación ya es correcta o el cambio es interno.
+  tools:
+    ast-grep:
+      enabled: false
+    shellcheck:
+      enabled: false
+    golangci-lint:
+      enabled: true
+    clippy:
+      enabled: false
+    ruff:
+      enabled: false
+    pylint:
+      enabled: false
+    actionlint:
+      enabled: true
+    zizmor:
+      enabled: true
+    gitleaks:
+      enabled: true
+    trufflehog:
+      enabled: true
+    semgrep:
+      enabled: true
+    trivy:
+      enabled: true
+    checkov:
+      enabled: false
+    hadolint:
+      enabled: false
+    yamllint:
+      enabled: false
+    markdownlint:
+      enabled: false
+    dotenvLint:
+      enabled: false
+    checkmake:
+      enabled: false
+    github-checks:
+      enabled: true
+    skillspector:
+      enabled: false
+    biome:
+      enabled: true
+    eslint:
+      enabled: true
+chat:
+  art: false
+  auto_reply: true
+  allow_non_org_members: false
+knowledge_base:
+  opt_out: false
+  web_search:
+    enabled: true
+  code_guidelines:
+    enabled: true
+    filePatterns:
+    - files: CONTRIBUTING.md
+      applyTo: '**/*'
+    - files: SECURITY.md
+      applyTo: '**/*'
+    - files: DESIGN.md
+      applyTo: '**/*'
+  learnings:
+    scope: auto
+    approval_delay: 0
+  issues:
+    scope: auto
+  pull_requests:
+    scope: auto
+  mcp:
+    usage: auto
+  automatic_linking_mode: enabled
+  automatic_repository_linking: true
+  linked_repositories: []
+issue_enrichment:
+  auto_enrich:
+    enabled: true
+  planning:
+    enabled: true
+    auto_planning:
+      enabled: true
+      labels:
+      - feature
+      - enhancement
+      - bug
+  labeling:
+    labeling_instructions:
+    - label: bug
+      instructions: Aplicar cuando se describa un comportamiento incorrecto o un fallo reproducible.
+    - label: enhancement
+      instructions: Aplicar cuando se pida una capacidad nueva o una mejora de comportamiento existente.
+    - label: documentation
+      instructions: Aplicar cuando el cambio afecte solo a documentación o ejemplos.
+    - label: security
+      instructions: Aplicar cuando el asunto mencione secretos, credenciales, permisos o exposición de datos.
+    auto_apply_labels: true
+code_generation:
+  unit_tests:
+    path_instructions:
+    - path: internal/**/*.go
+      instructions: Usa testing y t.TempDir; cubre errores de proveedores y concurrencia.
+    - path: web/src/**/*.ts
+      instructions: Prueba los casos de error de fetch y el estado vacío.
