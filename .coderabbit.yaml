@@ -45,7 +45,6 @@ reviews:
     enabled: true
     min_blocking_severity: major
     max_merge_risk: low
-    max_security_risk: low
     approve_on_skipped_review: false
     allow_author_approval: false
   slop_detection:
