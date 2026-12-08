@@ -66,7 +66,7 @@ web/
 internal/
   api/
     router.go             # Chi router, auth/session enforcement, static asset serving
-    auth.go               # Cookie session exchange, session check, logout, CSRF verification
+    auth.go               # Access request/claim, session check, logout, CSRF verification
     usage_handlers.go     # /api/analytics, /api/events, /api/sources, /api/discovery, /api/pricing, /api/reconciliation
     ingest_handlers.go    # /api/agents/register, /api/ingest (Bearer auth + rate declaration)
     sse.go                # /api/stream (alias /api/sse) live stream
@@ -74,7 +74,7 @@ internal/
   db/
     sqlite.go             # Pure-Go SQLite WAL setup, migrations, RateResolver wiring
     schema.go             # events, dynamic_pricing, text_measurements, cursors, errors, agents
-    auth.go               # One-time token issuance, atomic exchange, sealed sessions & revocation
+    auth.go               # Browser access requests, terminal approval claim, sealed sessions & revocation
     events.go             # Atomic event insertion, auto-pricing resolution, reconciliation storage
     queries.go            # Analytics, pagination, observed-only pricing, canonical agent filtering
   ingest/
