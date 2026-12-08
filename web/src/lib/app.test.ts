@@ -1,7 +1,14 @@
 import { describe, expect, it, beforeEach, afterEach, vi } from 'vitest';
 import { formatCompact, formatExact, formatMoney, pctRatio } from './format';
 import { THEMES, themeStore } from './theme.svelte';
-import { buildFilterQuery, checkSession, exchangeToken } from './api';
+import {
+  buildFilterQuery,
+  cancelAccess,
+  checkSession,
+  claimAccess,
+  fetchAccessRequest,
+  requestAccess,
+} from './api';
 import { connectTelemetryStream } from './sse';
 import { buildAgentOptions, normalizeAgentId, resolveAgentMeta } from './agents';
 import { requiredEndpointsForTab } from './viewLoader';
@@ -150,7 +157,7 @@ describe('unified agent normalization & options', () => {
   });
 });
 
-describe('session status and tokenless SSE behavior', () => {
+describe('session status, access requests, and local SSE behavior', () => {
   const originalFetch = globalThis.fetch;
   const originalEventSource = globalThis.EventSource;
 
@@ -160,62 +167,78 @@ describe('session status and tokenless SSE behavior', () => {
     vi.restoreAllMocks();
   });
 
-  it('defaults tokenRequired to true when omitted and detects local tokenless mode', async () => {
+  it('normalizes approval and local sessions without removed fields', async () => {
     globalThis.fetch = vi.fn().mockResolvedValueOnce(
-      new Response(JSON.stringify({ csrf: 'c1', expiresAt: '2026-12-01T00:00:00Z' }), { status: 200 }),
+      new Response(JSON.stringify({ authMode: 'approval', csrf: 'c1' }), { status: 200 }),
     );
-    const tokenSess = await checkSession();
-    expect(tokenSess).toEqual({
-      authMode: 'token',
-      tokenRequired: true,
-      permanent: undefined,
-      csrf: 'c1',
-      expiresAt: '2026-12-01T00:00:00Z',
-    });
+    expect(await checkSession()).toEqual({ authMode: 'approval', csrf: 'c1' });
 
     globalThis.fetch = vi.fn().mockResolvedValueOnce(
-      new Response(
-        JSON.stringify({ authMode: 'local', tokenRequired: false, csrf: '', expiresAt: '' }),
-        { status: 200 },
-      ),
+      new Response(JSON.stringify({ authMode: 'local', csrf: '' }), { status: 200 }),
     );
-    const localSess = await checkSession();
-    expect(localSess).toEqual({
-      authMode: 'local',
-      tokenRequired: false,
-      permanent: undefined,
-      csrf: '',
-      expiresAt: '',
-    });
+    expect(await checkSession()).toEqual({ authMode: 'local', csrf: '' });
 
     globalThis.fetch = vi.fn().mockResolvedValueOnce(new Response('unauthorized', { status: 401 }));
     expect(await checkSession()).toBeNull();
   });
 
-  it('exposes authMode, tokenRequired, and permanent flags from exchangeToken', async () => {
-    globalThis.fetch = vi.fn().mockResolvedValueOnce(
-      new Response(
-        JSON.stringify({
-          authMode: 'token',
-          tokenRequired: true,
-          permanent: true,
-          csrf: 'c2',
-          expiresAt: '2027-11-24T00:00:00Z',
-        }),
-        { status: 200 },
-      ),
+  it('requests access with same-origin JSON and exposes the pending code', async () => {
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      new Response(JSON.stringify({ status: 'pending', code: 'ABCD2345', expiresAt: '2026-12-01T00:00:00Z' }), {
+        status: 200,
+      }),
     );
-    const res = await exchangeToken('A'.repeat(43));
-    expect(res).toEqual({
-      authMode: 'token',
-      tokenRequired: true,
-      permanent: true,
-      csrf: 'c2',
-      expiresAt: '2027-11-24T00:00:00Z',
+    globalThis.fetch = fetchMock;
+
+    expect(await requestAccess()).toEqual({
+      status: 'pending',
+      code: 'ABCD2345',
+      expiresAt: '2026-12-01T00:00:00Z',
     });
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe('/auth/request');
+    expect(init.method).toBe('POST');
+    expect(init.credentials).toBe('same-origin');
+    expect(init.headers).toEqual({ 'Content-Type': 'application/json' });
+    expect(init.body).toBe('{}');
   });
 
-  it('does not expire local tokenless SSE on disconnect unless /auth/session returns 401 or 403', async () => {
+  it('surfaces API errors such as the request rate limit', async () => {
+    globalThis.fetch = vi.fn().mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: 'Demasiadas solicitudes. Espera un minuto.' }), { status: 429 }),
+    );
+    await expect(requestAccess()).rejects.toThrow('Demasiadas solicitudes. Espera un minuto.');
+  });
+
+  it('polls the bound request and cancels it with a JSON DELETE', async () => {
+    globalThis.fetch = vi.fn().mockResolvedValueOnce(
+      new Response(JSON.stringify({ status: 'approved', code: 'ABCD2345', expiresAt: '2026-12-01T00:00:00Z' }), {
+        status: 200,
+      }),
+    );
+    expect(await fetchAccessRequest()).toEqual({
+      status: 'approved',
+      code: 'ABCD2345',
+      expiresAt: '2026-12-01T00:00:00Z',
+    });
+
+    const deleteMock = vi.fn().mockResolvedValueOnce(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    globalThis.fetch = deleteMock;
+    await cancelAccess();
+    const [url, init] = deleteMock.mock.calls[0];
+    expect(url).toBe('/auth/request');
+    expect(init.method).toBe('DELETE');
+    expect(init.headers).toEqual({ 'Content-Type': 'application/json' });
+  });
+
+  it('claims an approved request into an approval session', async () => {
+    globalThis.fetch = vi.fn().mockResolvedValueOnce(
+      new Response(JSON.stringify({ authMode: 'approval', csrf: 'c2' }), { status: 200 }),
+    );
+    expect(await claimAccess()).toEqual({ authMode: 'approval', csrf: 'c2' });
+  });
+
+  it('does not expire local SSE on disconnect unless /auth/session returns 401 or 403', async () => {
     class MockEventSource {
       static latest: MockEventSource | null = null;
       listeners = new Map<string, Array<() => void>>();
@@ -241,13 +264,11 @@ describe('session status and tokenless SSE behavior', () => {
     let expiredCount = 0;
 
     globalThis.fetch = vi.fn().mockResolvedValueOnce(
-      new Response(JSON.stringify({ authMode: 'local', tokenRequired: false, csrf: '', expiresAt: '' }), {
-        status: 200,
-      }),
+      new Response(JSON.stringify({ authMode: 'local', csrf: '' }), { status: 200 }),
     );
 
     const stop = connectTelemetryStream({
-      tokenRequired: false,
+      authMode: 'local',
       onStatus: (live) => statuses.push(live),
       onChange: () => {},
       onExpired: () => {
