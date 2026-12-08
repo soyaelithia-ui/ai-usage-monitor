@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -306,8 +308,9 @@ func TestRequestRateLimitAndLocalModeRejection(t *testing.T) {
 	const host = "127.0.0.1:8080"
 	const origin = "http://127.0.0.1:8080"
 	for i := 0; i < db.RequestMaxAttempts; i++ {
-		if rec := doReq(t, srv, http.MethodPost, "/auth/request", host, origin, "127.0.0.1:60000", false, nil); rec.Code != http.StatusOK {
-			t.Fatalf("request %d = %d, want 200", i, rec.Code)
+		_, cookie := startAccess(t, srv, host, origin, "127.0.0.1:60000", false)
+		if rec := doReq(t, srv, http.MethodDelete, "/auth/request", host, origin, "127.0.0.1:60000", false, nil, cookie); rec.Code != 200 {
+			t.Fatal(rec.Code)
 		}
 	}
 	if rec := doReq(t, srv, http.MethodPost, "/auth/request", host, origin, "127.0.0.1:60000", false, nil); rec.Code != http.StatusTooManyRequests {
@@ -772,4 +775,75 @@ func approveBrowserSession(t *testing.T, store *db.Store, baseURL string) *http.
 	}
 	t.Fatal("claim did not set a session cookie")
 	return nil
+}
+
+func TestPendingAdmissionAndCleanup(t *testing.T) {
+	store, srv, clock, cleanup := newTestEnv(t)
+	defer cleanup()
+	const host = "127.0.0.1:8080"
+	const origin = "http://127.0.0.1:8080"
+	const remote = "127.0.0.1:60000"
+	code, cookie := startAccess(t, srv, host, origin, remote, false)
+	for i := 1; i < db.MaxPendingPerClient; i++ {
+		startAccess(t, srv, host, origin, remote, false)
+	}
+	if r := doReq(t, srv, http.MethodPost, "/auth/request", host, origin, remote, false, nil); r.Code != 429 {
+		t.Fatal(r.Code)
+	}
+	if r := doReq(t, srv, http.MethodPost, "/auth/request", host, origin, remote, false, nil, cookie); r.Code != 200 || decodeMap(t, r)["code"] != code {
+		t.Fatal("resume at capacity failed")
+	}
+	if _, err := store.DecideAccessRequest(code, true); err != nil {
+		t.Fatal(err)
+	}
+	if r := doReq(t, srv, http.MethodDelete, "/auth/request", host, origin, remote, false, nil, cookie); r.Code != 200 {
+		t.Fatal(r.Code)
+	}
+	if sess, err := store.ClaimAccessRequest(cookie.Value); err != nil || sess != nil {
+		t.Fatal("cancelled approval remained claimable", err)
+	}
+	code, cookie = startAccess(t, srv, host, origin, remote, false)
+	if _, err := store.DecideAccessRequest(code, true); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(db.RequestTTL)
+	if err := store.SweepAccessRequests(); err != nil {
+		t.Fatal(err)
+	}
+	if req, err := store.GetAccessRequest(cookie.Value); err != nil || req == nil || req.Status != db.StatusExpired {
+		t.Fatal("missing expiry grace", err)
+	}
+	clock.Advance(db.RequestTTL)
+	if err := store.SweepAccessRequests(); err != nil {
+		t.Fatal(err)
+	}
+	if req, err := store.GetAccessRequest(cookie.Value); err != nil || req != nil {
+		t.Fatal("expired approval not cleaned", err)
+	}
+}
+
+func TestConcurrentPendingAdmissions(t *testing.T) {
+	store, _, _, cleanup := newTestEnv(t)
+	defer cleanup()
+	results := make(chan error, 2*db.MaxPendingRequests)
+	start := make(chan struct{})
+	for i := 0; i < cap(results); i++ {
+		go func() {
+			<-start
+			_, err := store.CreateAccessRequest(fmt.Sprintf("192.0.2.%d", i+1), "test")
+			results <- err
+		}()
+	}
+	close(start)
+	admitted := 0
+	for i := 0; i < cap(results); i++ {
+		if err := <-results; err == nil {
+			admitted++
+		} else if !errors.Is(err, db.ErrAccessRequestLimit) {
+			t.Fatal(err)
+		}
+	}
+	if admitted != db.MaxPendingRequests {
+		t.Fatalf("admitted %d concurrent requests; want %d", admitted, db.MaxPendingRequests)
+	}
 }

@@ -234,16 +234,6 @@ func (s *Server) handleAuthRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ip := clientIP(r.RemoteAddr)
-	allowed, err := s.Store.CheckAndRecordRequestAttempt(ip)
-	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "Error de autenticación")
-		return
-	}
-	if !allowed {
-		w.Header().Set("Retry-After", "60")
-		writeJSONError(w, http.StatusTooManyRequests, "Demasiadas solicitudes. Espera un minuto.")
-		return
-	}
 	if id := s.requestCookieID(r); id != "" {
 		if req, err := s.Store.GetAccessRequest(id); err == nil && req != nil &&
 			(req.Status == db.StatusPending || req.Status == db.StatusApproved) {
@@ -252,6 +242,11 @@ func (s *Server) handleAuthRequest(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	req, err := s.Store.CreateAccessRequest(ip, r.UserAgent())
+	if errors.Is(err, db.ErrRequestAttemptLimit) {
+		w.Header().Set("Retry-After", "60")
+		writeJSONError(w, http.StatusTooManyRequests, "Demasiadas solicitudes. Espera un minuto.")
+		return
+	}
 	if errors.Is(err, db.ErrAccessRequestLimit) {
 		writeJSONError(w, http.StatusTooManyRequests, "Demasiadas solicitudes pendientes")
 		return
@@ -295,7 +290,7 @@ func (s *Server) handleAuthClaim(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case req == nil:
 			writeJSONError(w, http.StatusUnauthorized, "Solicitud de acceso no encontrada")
-		case req.Status == db.StatusPending:
+		case req.Status == db.StatusPending || req.Status == db.StatusApproved:
 			writeJSONError(w, http.StatusAccepted, "Aprobación pendiente")
 		case req.Status == db.StatusExpired:
 			writeJSONError(w, http.StatusGone, "La solicitud caducó")
@@ -316,7 +311,10 @@ func (s *Server) handleAuthClaim(w http.ResponseWriter, r *http.Request) {
 
 // handleAuthRequestCancel drops the pending request bound to this browser.
 func (s *Server) handleAuthRequestCancel(w http.ResponseWriter, r *http.Request) {
-	if err := s.Store.CancelAccessRequest(s.requestCookieID(r)); err != nil {
+	if err := s.Store.CancelAccessRequest(s.requestCookieID(r)); errors.Is(err, db.ErrAccessRequestNotFound) {
+		writeJSONError(w, http.StatusNotFound, "Solicitud no encontrada")
+		return
+	} else if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "Error de autenticación")
 		return
 	}

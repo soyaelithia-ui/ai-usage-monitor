@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/mattn/go-isatty"
 	"github.com/soyaelithia-ui/ai-usage-monitor/internal/api"
 	"github.com/soyaelithia-ui/ai-usage-monitor/internal/config"
 	"github.com/soyaelithia-ui/ai-usage-monitor/internal/db"
@@ -176,10 +177,9 @@ func runAccessCommand(store *db.Store, subcmd string, args []string) error {
 	return nil
 }
 
-// isTerminal reports whether f is an interactive terminal, without extra dependencies.
+// isTerminal reports whether f is an interactive terminal.
 func isTerminal(f *os.File) bool {
-	info, err := f.Stat()
-	return err == nil && info.Mode()&os.ModeCharDevice != 0
+	return isatty.IsTerminal(f.Fd()) || isatty.IsCygwinTerminal(f.Fd())
 }
 
 // runTerminalApprovals prompts the operator on the server terminal for each new browser request.

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -122,12 +122,6 @@ async function main() {
     CODEX_ROOT: codexRoot,
   };
 
-  const issueToken = () => {
-    const out = execFileSync(BINARY_PATH, ['issue'], { env, encoding: 'utf8' });
-    return JSON.parse(out).token;
-  };
-
-  issueToken();
   const proc = spawn(BINARY_PATH, [], { env, stdio: ['ignore', 'pipe', 'pipe'] });
   let stderr = '';
   proc.stderr.on('data', (d) => {
@@ -155,7 +149,6 @@ async function main() {
     });
 
     const authAndLoad = async (viewport, reducedMotion = 'no-preference') => {
-      const token = issueToken();
       const ctx = await browser.newContext({ viewport, userAgent: CHROME_UA, reducedMotion });
       const page = await ctx.newPage();
       const pageErrors = [];
@@ -192,15 +185,14 @@ async function main() {
       assert.equal(accessIconHref, '/favicon.svg', `Expected link[rel="icon"] to be /favicon.svg, got ${accessIconHref}`);
       assert.ok(!accessIconHref?.includes('codex.svg') && !accessIconHref?.includes('openai.svg'));
 
-      // Invalid token validation
-      await page.getByLabel('Token de acceso').fill('invalid-short-token');
-      await page.getByRole('button', { name: 'Abrir mi panel' }).click();
-      await page.locator('#error').waitFor({ state: 'visible' });
-      assert.match(await page.locator('#error').textContent(), /43 caracteres/);
-
-      // Valid token exchange
-      await page.getByLabel('Token de acceso').fill(token);
-      await page.getByRole('button', { name: 'Abrir mi panel' }).click();
+      await page.getByRole('button', { name: 'Solicitar acceso' }).click();
+      const code = await page.locator('#request-code').innerText();
+      await page.reload();
+      assert.equal(await page.locator('#request-code').innerText(), code);
+      const invalid = spawnSync(BINARY_PATH, ['approve', 'INVALID'], { env });
+      assert.equal(invalid.status, 1);
+      execFileSync(BINARY_PATH, ['approve', code], { env });
+      await page.getByRole('button', { name: 'Comprobar aprobación' }).click();
       await page.waitForSelector('.live-dot-inline.on', { timeout: 10_000 });
       assert.equal(new URL(page.url()).pathname, '/');
       const appIconHref = await page.locator('link[rel="icon"]').getAttribute('href');
@@ -529,40 +521,34 @@ async function main() {
     await mCtx.close();
 
     // ------------------------------------------------------------------
-    // 3. Phase 2a: Permanent/reusable token works across two separate browser contexts
-    // ------------------------------------------------------------------
-    const permOut = execFileSync(BINARY_PATH, ['issue', '--permanent'], { env, encoding: 'utf8' });
-    const permPayload = JSON.parse(permOut);
-    const permToken = permPayload.token;
-    assert.ok(permToken && permToken.length === 43, 'issue --permanent must emit a 43-char token');
-    assert.equal(permPayload.permanent, true, 'issue --permanent must report permanent: true');
+    // A second browser cannot claim the first browser's approval.
+    const first = await browser.newContext({ userAgent: CHROME_UA });
+    const second = await browser.newContext({ userAgent: CHROME_UA });
+    const firstPage = await first.newPage();
+    await firstPage.goto(origin);
+    await firstPage.getByRole('button', { name: 'Solicitar acceso' }).click();
+    const code = await firstPage.locator('#request-code').innerText();
+    execFileSync(BINARY_PATH, ['approve', code], { env });
+    const foreignClaim = await second.request.post(origin + '/auth/claim', {
+      headers: { Origin: origin, 'Content-Type': 'application/json' },
+    });
+    assert.equal(foreignClaim.status(), 401);
+    await firstPage.getByRole('button', { name: 'Comprobar aprobación' }).click();
+    await firstPage.waitForSelector('.live-dot-inline.on');
+    const secondPage = await second.newPage();
+    await secondPage.goto(origin);
+    await secondPage.getByRole('button', { name: 'Solicitar acceso' }).click();
+    const secondCode = await secondPage.locator('#request-code').innerText();
+    execFileSync(BINARY_PATH, ['approve', secondCode], { env });
+    await secondPage.getByRole('button', { name: 'Comprobar aprobación' }).click();
+    await secondPage.waitForFunction(() => document.body.innerText.includes('2 eventos'));
+    assert.equal(new URL(secondPage.url()).pathname, '/');
+    assert.equal(await firstPage.locator('button[aria-label="Cerrar sesión"]').count(), 1);
+    await firstPage.reload();
+    await firstPage.waitForSelector('.live-dot-inline.on');
+    await first.close();
+    await second.close();
 
-    const permCtx1 = await browser.newContext({ viewport: { width: 1440, height: 900 }, userAgent: CHROME_UA });
-    const permPage1 = await permCtx1.newPage();
-    await permPage1.goto(origin + '/', { waitUntil: 'domcontentloaded' });
-    await permPage1.waitForSelector('#access-form', { timeout: 10_000 });
-    await permPage1.getByLabel('Token de acceso').fill(permToken);
-    await permPage1.getByRole('button', { name: 'Abrir mi panel' }).click();
-    await permPage1.waitForSelector('.live-dot-inline.on', { timeout: 10_000 });
-    assert.equal(new URL(permPage1.url()).pathname, '/');
-    assert.equal(await permPage1.locator('button[aria-label="Cerrar sesión"]').count(), 1);
-
-    const permCtx2 = await browser.newContext({ viewport: { width: 1440, height: 900 }, userAgent: CHROME_UA });
-    const permPage2 = await permCtx2.newPage();
-    await permPage2.goto(origin + '/', { waitUntil: 'domcontentloaded' });
-    await permPage2.waitForSelector('#access-form', { timeout: 10_000 });
-    await permPage2.getByLabel('Token de acceso').fill(permToken);
-    await permPage2.getByRole('button', { name: 'Abrir mi panel' }).click();
-    await permPage2.waitForSelector('.live-dot-inline.on', { timeout: 10_000 });
-    assert.equal(new URL(permPage2.url()).pathname, '/');
-    await permPage2.waitForFunction(() => document.body.innerText.includes('2 eventos'), { timeout: 10_000 });
-
-    await permPage1.reload({ waitUntil: 'domcontentloaded' });
-    await permPage1.waitForSelector('.live-dot-inline.on', { timeout: 10_000 });
-    await permCtx1.close();
-    await permCtx2.close();
-
-    // ------------------------------------------------------------------
     // 4. Phase 2b: Local tokenless mode (AUTH_MODE=local)
     // ------------------------------------------------------------------
     localTmpDir = mkdtempSync(join(tmpdir(), 'aum-local-e2e-'));
@@ -671,7 +657,7 @@ async function main() {
     await localCtx.close();
 
     console.log(
-      'BROWSER E2E AUDIT PASSED: Desktop (1440x900), Mobile (390x844), /favicon.svg, no separate pricing note paragraph, permanent token reuse, local tokenless mode, active-view-only fetches, unified agent ID, semantic History ARIA, zero inline styles/CSP violations, zero tokenizer UI, 8 theme/mode WCAG AA combos, anti-FOUC, SSE live update, <details>, tabular-nums, keyboard focus, reduced-motion, and logout/revocation.',
+      'BROWSER E2E AUDIT PASSED: Desktop (1440x900), Mobile (390x844), /favicon.svg, no separate pricing note paragraph, browser-bound approval, local tokenless mode, active-view-only fetches, unified agent ID, semantic History ARIA, zero inline styles/CSP violations, zero tokenizer UI, 8 theme/mode WCAG AA combos, anti-FOUC, SSE live update, <details>, tabular-nums, keyboard focus, reduced-motion, and logout/revocation.',
     );
   } catch (err) {
     console.error('Server stderr:\n' + stderr);

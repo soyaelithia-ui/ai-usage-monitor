@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { exchangeToken } from '../lib/api';
+  import { onMount } from 'svelte';
+  import { accessRequest, claimAccess } from '../lib/api';
   import type { SessionStatus } from '../lib/types';
 
   interface Props {
@@ -9,37 +10,28 @@
 
   let { initialNotice = '', onAuthenticated }: Props = $props();
 
-  let token = $state('');
+  let code = $state('');
   let errorMsg = $state('');
-  let submitting = $state(false);
+  let busy = $state(true);
 
-  const TOKEN_RE = /^[A-Za-z0-9_-]{43}$/;
-
-  $effect(() => {
-    if (initialNotice) {
-      errorMsg = initialNotice;
-    }
-  });
-
-  async function handleSubmit(e: SubmitEvent) {
-    e.preventDefault();
-    errorMsg = '';
-    const candidate = token.trim();
-    token = '';
-    if (!TOKEN_RE.test(candidate)) {
-      errorMsg = 'Formato inválido: el token debe tener 43 caracteres base64url.';
-      return;
-    }
-    submitting = true;
+  async function update(method: 'GET' | 'POST' | 'DELETE') {
+    busy = true;
     try {
-      const sess = await exchangeToken(candidate);
-      onAuthenticated(sess.csrf, sess.expiresAt, sess);
+      const req = await accessRequest(method);
+      code = req.status === 'pending' || req.status === 'approved' ? req.code ?? '' : '';
+      errorMsg = req.status === 'denied' ? 'Solicitud denegada' : req.status === 'expired' ? 'La solicitud caducó' : '';
+      if (req.status === 'approved') {
+        const sess = await claimAccess();
+        if (sess) onAuthenticated(sess.csrf, sess.expiresAt, sess);
+      }
     } catch (err) {
-      errorMsg = err instanceof Error ? err.message : 'No se pudo autenticar la sesión';
+      errorMsg = err instanceof Error ? err.message : 'Error de autenticación';
     } finally {
-      submitting = false;
+      busy = false;
     }
   }
+
+  onMount(() => { void update('GET'); });
 </script>
 
 <div class="access-shell">
@@ -55,25 +47,15 @@
 
     <h1>Iniciar sesión</h1>
 
-    <form id="access-form" onsubmit={handleSubmit} novalidate>
-      <label for="token">Token de acceso</label>
-      <input
-        id="token"
-        name="token"
-        type="password"
-        autocomplete="current-password"
-        required
-        spellcheck="false"
-        maxlength="64"
-        aria-describedby="token-hint"
-        bind:value={token}
-        placeholder="Introduce tu clave de acceso"
-      />
-      <button type="submit" class="access-cta" disabled={submitting}>
-        {submitting ? 'Verificando…' : 'Abrir mi panel'}
-      </button>
-      <p id="error" class="access-error" role="alert" aria-live="assertive">{errorMsg}</p>
-      <small id="token-hint" class="muted-text">Admite tokens de un solo uso, con TTL o permanentes.</small>
-    </form>
+    <div id="access-form">
+      {#if code}
+        <p>Aprueba este código en la terminal: <strong id="request-code">{code}</strong></p>
+        <button class="access-cta" disabled={busy} onclick={() => update('GET')}>Comprobar aprobación</button>
+        <button disabled={busy} onclick={() => update('DELETE')}>Cancelar solicitud</button>
+      {:else}
+        <button class="access-cta" disabled={busy} onclick={() => update('POST')}>Solicitar acceso</button>
+      {/if}
+      <p id="error" class="access-error" role="alert">{errorMsg || initialNotice}</p>
+    </div>
   </main>
 </div>

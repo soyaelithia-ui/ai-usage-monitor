@@ -14,7 +14,8 @@ const (
 	// RequestTTL bounds how long a browser access request may wait for a terminal decision.
 	RequestTTL = 10 * time.Minute
 	// MaxPendingRequests caps the pending queue so a remote client cannot flood the terminal.
-	MaxPendingRequests = 20
+	MaxPendingRequests  = 20
+	MaxPendingPerClient = 3
 	// RequestMaxAttempts and RequestAttemptWinMs rate-limit request creation per client IP.
 	RequestMaxAttempts  = 20
 	RequestAttemptWinMs = 60_000
@@ -32,6 +33,7 @@ const (
 
 var (
 	ErrAccessRequestNotFound = errors.New("access request not found or no longer pending")
+	ErrRequestAttemptLimit   = errors.New("too many request attempts")
 	ErrAccessRequestLimit    = errors.New("too many pending access requests")
 )
 
@@ -76,19 +78,11 @@ func (s *Store) Revoke() error {
 	return tx.Commit()
 }
 
-// CheckAndRecordRequestAttempt enforces a per-IP rate limit for browser access requests.
-func (s *Store) CheckAndRecordRequestAttempt(ip string) (bool, error) {
-	nowMs := s.NowFn().UnixMilli()
-	tx, err := s.SQL.Begin()
-	if err != nil {
-		return false, err
-	}
-	defer func() { _ = tx.Rollback() }()
-
+func recordRequestAttempt(tx *sql.Tx, ip string, nowMs int64) (bool, error) {
 	key := "request:" + ip
 	var count int
 	var until int64
-	err = tx.QueryRow(`SELECT count, until FROM attempts WHERE key=?`, key).Scan(&count, &until)
+	err := tx.QueryRow(`SELECT count, until FROM attempts WHERE key=?`, key).Scan(&count, &until)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return false, err
 	}
@@ -109,40 +103,52 @@ func (s *Store) CheckAndRecordRequestAttempt(ip string) (bool, error) {
 	); err != nil {
 		return false, err
 	}
-	if err := tx.Commit(); err != nil {
-		return false, err
-	}
 	return true, nil
 }
 
 // CreateAccessRequest queues one browser access request for terminal approval.
 func (s *Store) CreateAccessRequest(ip, userAgent string) (*AccessRequest, error) {
-	nowMs := s.NowFn().UnixMilli()
-	var pending int
-	if err := s.SQL.QueryRow(
-		`SELECT COUNT(*) FROM access_requests WHERE status=? AND expires>?`,
-		StatusPending, nowMs,
-	).Scan(&pending); err != nil {
+	tx, err := s.SQL.Begin()
+	if err != nil {
 		return nil, err
 	}
-	if pending >= MaxPendingRequests {
+	defer tx.Rollback()
+	nowMs := s.NowFn().UnixMilli()
+	var pending, clientPending int
+	if err := tx.QueryRow(
+		`SELECT COUNT(*), COUNT(CASE WHEN ip=? THEN 1 END) FROM access_requests WHERE status=? AND expires>?`,
+		ip, StatusPending, nowMs,
+	).Scan(&pending, &clientPending); err != nil {
+		return nil, err
+	}
+	if pending >= MaxPendingRequests || clientPending >= MaxPendingPerClient {
 		return nil, ErrAccessRequestLimit
 	}
 
+	allowed, err := recordRequestAttempt(tx, ip, nowMs)
+	if err != nil {
+		return nil, err
+	}
+	if !allowed {
+		return nil, ErrRequestAttemptLimit
+	}
 	id, err := security.GenerateSecret()
 	if err != nil {
 		return nil, err
 	}
-	code, err := s.uniqueRequestCode(nowMs)
+	code, err := uniqueRequestCode(tx, nowMs)
 	if err != nil {
 		return nil, err
 	}
 	expiresMs := nowMs + RequestTTL.Milliseconds()
-	if _, err := s.SQL.Exec(
+	if _, err := tx.Exec(
 		`INSERT INTO access_requests(id, code, ip, user_agent, created, expires, status)
 		 VALUES (?, ?, ?, ?, ?, ?, ?)`,
 		id, code, ip, sanitizeUserAgent(userAgent), nowMs, expiresMs, StatusPending,
 	); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	return &AccessRequest{
@@ -151,14 +157,14 @@ func (s *Store) CreateAccessRequest(ip, userAgent string) (*AccessRequest, error
 	}, nil
 }
 
-func (s *Store) uniqueRequestCode(nowMs int64) (string, error) {
+func uniqueRequestCode(tx *sql.Tx, nowMs int64) (string, error) {
 	for attempt := 0; attempt < 8; attempt++ {
 		code, err := generateRequestCode()
 		if err != nil {
 			return "", err
 		}
 		var dummy int
-		err = s.SQL.QueryRow(
+		err = tx.QueryRow(
 			`SELECT 1 FROM access_requests WHERE code=? AND status IN (?, ?) AND expires>?`,
 			code, StatusPending, StatusApproved, nowMs,
 		).Scan(&dummy)
@@ -266,13 +272,13 @@ func (s *Store) ClaimAccessRequest(id string) (*SessionInfo, error) {
 	if id == "" {
 		return nil, nil
 	}
-	nowMs := s.NowFn().UnixMilli()
 	tx, err := s.SQL.Begin()
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	nowMs := s.NowFn().UnixMilli()
 	var dummy int
 	err = tx.QueryRow(
 		`UPDATE access_requests SET status=? WHERE id=? AND status=? AND expires>? RETURNING 1`,
@@ -294,14 +300,16 @@ func (s *Store) ClaimAccessRequest(id string) (*SessionInfo, error) {
 	return sess, nil
 }
 
-// CancelAccessRequest drops a not-yet-decided request (browser cancel).
+// CancelAccessRequest withdraws an unclaimed request, including one just approved.
 func (s *Store) CancelAccessRequest(id string) error {
-	if id == "" {
-		return nil
+	res, err := s.SQL.Exec(`DELETE FROM access_requests WHERE id=? AND status IN (?,?,?)`, id, StatusPending, StatusDenied, StatusApproved)
+	if err != nil {
+		return err
 	}
-	_, err := s.SQL.Exec(
-		`DELETE FROM access_requests WHERE id=? AND status IN (?, ?)`, id, StatusPending, StatusDenied,
-	)
+	n, err := res.RowsAffected()
+	if err == nil && n == 0 {
+		return ErrAccessRequestNotFound
+	}
 	return err
 }
 
@@ -309,7 +317,7 @@ func (s *Store) CancelAccessRequest(id string) error {
 func (s *Store) SweepAccessRequests() error {
 	nowMs := s.NowFn().UnixMilli()
 	_, err := s.SQL.Exec(
-		`DELETE FROM access_requests WHERE expires<=? AND status<>?`, nowMs, StatusApproved,
+		`DELETE FROM access_requests WHERE expires<=?`, nowMs-RequestTTL.Milliseconds(),
 	)
 	return err
 }
