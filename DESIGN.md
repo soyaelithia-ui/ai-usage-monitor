@@ -38,7 +38,7 @@ Design specification for `ai-usage-monitor` (Go + Svelte 5 single-binary console
 ### Interactive, Accent & Chart Colors
 
 - **Emerald Primary (`--accent-primary: #10b981`)**: Primary brand and telemetry accent:
-  - `--accent-primary-text: #04130d` (ink on primary accent fills and `/access` CTA button).
+  - `--accent-primary-text: #04130d` (ink on primary accent fills and the `/access` primary CTA `.access-cta`).
   - `--accent-primary-bg: rgba(16, 185, 129, 0.12)` (`.chip-btn.active`, `.models-count-badge`, and `/access` `.brand-mark`).
   - `--chart-series-1: #10b981` (input token bars and sparkline input series).
   - `--status-live-dot: #10b981` (live inline header dot and active agent dots).
@@ -48,7 +48,7 @@ Design specification for `ai-usage-monitor` (Go + Svelte 5 single-binary console
   - `--chart-series-2: #60a5fa` (output token bars, sparkline output series, and cumulative cost area/polyline).
   - Applied to `.violet-text` and `.violet-fill` (reasoning telemetry readout and alternating detected-model bars).
 - **Chart Grid & Axis Ink**: `--chart-grid: #1f1f27`, `--chart-text: #747782`.
-- **Auth Validation Error**: `--danger: #f87171` (dark) / `#dc2626` (light).
+- **Auth Request Error (`.access-error`)**: `--danger: #f87171` (dark) / `#dc2626` (light).
 
 ### Typography Hierarchy
 
@@ -72,7 +72,7 @@ Defined globally in `web/src/app.css` (with darkened `--agent-color` overrides u
 
 - **Live / Running (`.live-dot-inline.on`, `.state-dot.state-running`, `.agent-source-state.state-running i`, `.status-inline.active`)**: Dot filled with `--status-live-dot` (`#10b981`); `.status-inline.active` label uses `--accent-primary` (`#10b981`).
 - **Offline / Idle / Waiting**: `.live-dot-inline` and `.agent-source-state i` default to `--text-muted` (`#7b7e89`); `.state-dot` and `.status-inline i` default to `--text-faint` (`#52555f`).
-- **Status Notice / Auth Error**: `.notice` uses `var(--bg-panel)` with `1px solid var(--border-primary)` and `var(--text-secondary)`; access validation errors use `--danger`.
+- **Status Notice / Auth Error**: `.notice` uses `var(--bg-panel)` with `1px solid var(--border-primary)` and `var(--text-secondary)`; `/access` request errors (`.access-error`) use `--danger`.
 
 ---
 
@@ -99,7 +99,7 @@ Defined globally in `web/src/app.css` (with darkened `--agent-color` overrides u
 ### Buttons & Interactive Controls
 
 - **Standard Button (`button`)**: `var(--bg-tile)` fill, `1px solid var(--border-primary)`, `8px` radius, `7px 12px` padding, `13px`, weight `500`. Hover (`:not(:disabled):not(:active)`): `var(--bg-tile-hover)`, `border-color: var(--border-focus)`, `translateY(-1px)`, `var(--lift-shadow)`. Active (`:not(:disabled)`): `translateY(1px) scale(0.99)`.
-- **Primary Auth CTA Button (`.access-submit`)**: `var(--accent-primary)` (`#10b981`) fill, `var(--accent-primary-text)` (`#04130d`) text, `8px` radius, `11px 16px` padding, `14px` font-weight `600`.
+- **Primary Auth CTA Button (`.access-cta`)**: `var(--accent-primary)` (`#10b981`) fill, `var(--accent-primary-text)` (`#04130d`) text, `8px` radius, `11px 16px` padding, `14px` font-weight `600`. Used for the initial access request and the retry action; the secondary `.access-secondary` button (cancel a pending request) uses the standard button surface.
 - **Navigation Drawer Buttons (`nav button`)**: Transparent fill, `var(--text-secondary)` text, `8px` radius, `8px 10px` padding, `13.5px`. Hover: `var(--bg-tile)`, `var(--text-primary)`, `translateY(-1px)`. Active: `var(--bg-tile)` fill, `var(--text-primary)` text, weight `600`.
 - **Segmented Time Window Controls (`.segments`)**: `var(--bg-panel)` container, `1px solid var(--border-primary)`, `9px` radius, `3px` padding, `2px` gap. Pill (`button`): `6px` radius, `5px 14px` padding, `12.5px`, `var(--text-muted)`. Selected pill: `var(--bg-tile)` fill, `var(--text-primary)` text, weight `600`.
 
