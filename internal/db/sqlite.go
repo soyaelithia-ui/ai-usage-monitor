@@ -86,6 +86,11 @@ func Open(path, machineKeyOverride string, nowFn func() time.Time) (*Store, erro
 		return nil, fmt.Errorf("drop legacy accesses: %w", err)
 	}
 
+	if err := syncAccessRequestKey(sqlDB, sealer); err != nil {
+		_ = sqlDB.Close()
+		return nil, fmt.Errorf("sync access request key: %w", err)
+	}
+
 	nowMs := strconv.FormatInt(nowFn().UnixMilli(), 10)
 	if _, err := sqlDB.Exec(`INSERT OR IGNORE INTO meta(key, value) VALUES ('activation', ?)`, nowMs); err != nil {
 		_ = sqlDB.Close()

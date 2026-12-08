@@ -62,6 +62,35 @@ type SessionInfo struct {
 	ExpiresAt   string
 }
 
+// syncAccessRequestKey invalidates requests when the store opens with a different
+// machine key. On upgrade, requests without a recorded key are discarded too.
+func syncAccessRequestKey(sqlDB *sql.DB, sealer *security.Sealer) error {
+	tx, err := sqlDB.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	result, err := tx.Exec(`
+		INSERT INTO meta(key, value) VALUES ('access_request_key', ?)
+		ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE meta.value<>excluded.value`,
+		sealer.Seal("ai-usage-monitor:access-request-key:v1"),
+	)
+	if err != nil {
+		return err
+	}
+	changed, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if changed != 0 {
+		if _, err := tx.Exec(`DELETE FROM access_requests`); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
 // Revoke deletes every session and pending access request.
 func (s *Store) Revoke() error {
 	tx, err := s.SQL.Begin()
