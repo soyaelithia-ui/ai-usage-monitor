@@ -1,4 +1,5 @@
 import type {
+  AccessRequest,
   AnalyticsResponse,
   DiscoveryResponse,
   EventsResponse,
@@ -49,15 +50,29 @@ export function buildFilterQuery(filters: SharedFilters, extra: Record<string, s
 }
 
 function normalizeSessionStatus(raw: Partial<SessionStatus>): SessionStatus {
-  const tokenRequired = raw.tokenRequired ?? raw.authMode !== 'local';
-  const authMode = raw.authMode ?? (tokenRequired ? 'token' : 'local');
   return {
-    authMode,
-    tokenRequired,
-    permanent: raw.permanent,
+    authMode: raw.authMode === 'local' ? 'local' : 'approval',
     csrf: raw.csrf ?? '',
-    expiresAt: raw.expiresAt ?? '',
   };
+}
+
+async function apiMutation<T>(url: string, method: 'POST' | 'DELETE'): Promise<T> {
+  const res = await fetch(url, {
+    method,
+    headers: { 'Content-Type': 'application/json' },
+    credentials: 'same-origin',
+    cache: 'no-store',
+    body: method === 'POST' ? JSON.stringify({}) : undefined,
+  });
+  if (!res.ok) {
+    let msg = `Error HTTP ${res.status}`;
+    try {
+      const body = await res.json();
+      if (body?.error) msg = body.error;
+    } catch {}
+    throw new Error(msg);
+  }
+  return (await res.json()) as T;
 }
 
 export async function checkSession(): Promise<SessionStatus | null> {
@@ -69,23 +84,21 @@ export async function checkSession(): Promise<SessionStatus | null> {
   return normalizeSessionStatus((await res.json()) as Partial<SessionStatus>);
 }
 
-export async function exchangeToken(token: string): Promise<SessionStatus> {
-  const res = await fetch('/auth/exchange', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    credentials: 'same-origin',
-    cache: 'no-store',
-    body: JSON.stringify({ token }),
-  });
-  if (!res.ok) {
-    let msg = 'No se pudo autenticar la sesión';
-    try {
-      const body = await res.json();
-      if (body?.error) msg = body.error;
-    } catch {}
-    throw new Error(msg);
-  }
-  return normalizeSessionStatus((await res.json()) as Partial<SessionStatus>);
+export async function requestAccess(): Promise<AccessRequest> {
+  return apiMutation<AccessRequest>('/auth/request', 'POST');
+}
+
+export async function fetchAccessRequest(): Promise<AccessRequest> {
+  return apiGet<AccessRequest>('/auth/request');
+}
+
+export async function claimAccess(): Promise<SessionStatus> {
+  const sess = await apiMutation<Partial<SessionStatus>>('/auth/claim', 'POST');
+  return normalizeSessionStatus(sess);
+}
+
+export async function cancelAccess(): Promise<void> {
+  await apiMutation<{ ok: boolean }>('/auth/request', 'DELETE');
 }
 
 export async function logoutSession(csrf: string): Promise<void> {

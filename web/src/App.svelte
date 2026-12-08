@@ -21,6 +21,7 @@
   import { themeStore } from './lib/theme.svelte';
   import type {
     AnalyticsResponse,
+    AuthMode,
     DiscoveryResponse,
     EventsResponse,
     ReconciliationResponse,
@@ -36,7 +37,7 @@
 
   let authChecking = $state(true);
   let authenticated = $state(false);
-  let tokenRequired = $state(true);
+  let authMode = $state<AuthMode>('approval');
   let csrf = $state('');
   let sessionNotice = $state('');
 
@@ -74,7 +75,7 @@
   function expireToAccess(reason = 'Tu sesión ha caducado o fue revocada.'): void {
     requestSeq++;
     authenticated = false;
-    tokenRequired = true;
+    authMode = 'approval';
     csrf = '';
     sseLive = false;
     analytics = null;
@@ -164,7 +165,7 @@
       try {
         const sess = await checkSession();
         if (sess) {
-          tokenRequired = sess.tokenRequired ?? (sess.authMode !== 'local');
+          authMode = sess.authMode ?? 'approval';
           csrf = sess.csrf ?? '';
           authenticated = true;
           if (window.location.pathname === '/access') {
@@ -185,7 +186,7 @@
   $effect(() => {
     if (!authenticated) return;
     const stopStream = connectTelemetryStream({
-      tokenRequired,
+      authMode,
       onStatus: (live) => {
         sseLive = live;
       },
@@ -201,8 +202,8 @@
     };
   });
 
-  function handleAuthenticated(nextCsrf: string, _expiresAt: string, sess?: SessionStatus): void {
-    tokenRequired = sess?.tokenRequired ?? (sess ? sess.authMode !== 'local' : true);
+  function handleAuthenticated(nextCsrf: string, sess?: SessionStatus): void {
+    authMode = sess?.authMode ?? 'approval';
     csrf = nextCsrf;
     sessionNotice = '';
     authenticated = true;
@@ -294,7 +295,7 @@
         {activeTab}
         windowValue={filters.window}
         live={sseLive}
-        showLogout={tokenRequired}
+        showLogout={authMode === 'approval'}
         onToggleSidebar={handleToggleSidebar}
         onWindowChange={handleWindowChange}
         onLogout={handleLogout}
