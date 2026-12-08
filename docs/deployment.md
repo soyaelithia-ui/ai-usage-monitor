@@ -1,6 +1,6 @@
 # Despliegue
 
-El binario único **AI Usage Monitor** (`cmd/server`) escucha por defecto en loopback (`127.0.0.1:8080`) con autenticación por token de un solo uso. Para exposición en Internet, publica el servicio tras un proxy HTTPS de borde y bloquea `/api/ingest` y `/api/agents/register` desde el exterior. Para uso doméstico o de oficina, también admite despliegue directo en red local (`--lan`, `bindAddr`, `allowLan`), tokens permanentes o estáticos (`--permanent`, `accessToken`) y un modo opcional sin token restringido estrictamente a direcciones IP de red local (`AUTH_MODE=local` / `--local`).
+El binario único **AI Usage Monitor** (`cmd/server`) escucha por defecto en loopback (`127.0.0.1:8080`) y exige aprobar cada navegador desde la terminal de la máquina. Para exposición en Internet, publica el servicio tras un proxy HTTPS de borde y bloquea `/api/ingest` y `/api/agents/register` desde el exterior. Para uso doméstico o de oficina, también admite despliegue directo en red local (`--lan`, `bindAddr`, `allowLan`) con aprobación desde la terminal del servidor, y un modo opcional `local` sin aprobación restringido estrictamente a direcciones IP de red local (`AUTH_MODE=local` / `--local` / `--no-token`).
 
 ## Compilación del binario único
 
@@ -32,7 +32,7 @@ Ejemplo mínimo de `/etc/ai-usage-monitor/backend.json` para proxy HTTPS:
   "allowedOrigins": ["https://panel.example.com"],
   "backendPort": 8080,
   "bindAddr": "127.0.0.1",
-  "authMode": "token",
+  "authMode": "approval",
   "allowLan": false,
   "db": "/var/lib/ai-usage-monitor/usage.db",
   "ingestKey": "<43-char-base64url-secret>",
@@ -42,7 +42,7 @@ Ejemplo mínimo de `/etc/ai-usage-monitor/backend.json` para proxy HTTPS:
 }
 ```
 
-Genera secretos aleatorios de 256 bits en formato base64url (43 caracteres), por ejemplo con `openssl rand 32 | basenc --base64url | tr -d '='`.
+Genera secretos aleatorios de 256 bits en formato base64url (43 caracteres) para `ingestKey`/`gatewayKey`, por ejemplo con `openssl rand 32 | basenc --base64url | tr -d '='`.
 
 Instalación de la unidad systemd:
 
@@ -89,7 +89,7 @@ Al ejecutar el binario directamente, el servidor sirve únicamente **HTTP plano*
 Para escuchar en todas las interfaces o en una IP privada concreta de tu red local:
 
 ```sh
-# Escucha en 0.0.0.0:8080 con orígenes LAN habilitados y modo token
+# Escucha en 0.0.0.0:8080 con orígenes LAN habilitados y aprobación en terminal
 ./bin/ai-usage-monitor --lan
 
 # O vincula una IP privada concreta y puerto personalizado
@@ -103,7 +103,7 @@ O mediante `/etc/ai-usage-monitor/backend.json`:
   "bindAddr": "192.168.1.50",
   "backendPort": 8080,
   "allowLan": true,
-  "authMode": "token",
+  "authMode": "approval",
   "db": "/var/lib/ai-usage-monitor/usage.db"
 }
 ```
@@ -120,61 +120,58 @@ Comportamiento de orígenes y cookies en LAN directa:
 
 Para publicar el panel en LAN con TLS (p. ej. `https://usage.home.local` o `https://192.168.1.50` con Nginx o Caddy):
 
-1. Mantén el backend escuchando en loopback (`"bindAddr": "127.0.0.1"`, `"authMode": "token"`).
+1. Mantén el backend escuchando en loopback (`"bindAddr": "127.0.0.1"`, `"authMode": "approval"`).
 2. Configura `"origin": "https://usage.home.local"` (y `"allowedOrigins"` si procede; si terminas sirviendo HTTP plano LAN tras proxy local, activa `"allowLan": true`).
 3. Haz que el proxy **limpie todas las cabeceras de reenvío** (`X-Forwarded-*`, `X-Real-IP`, `Forwarded`, `Via`) como en el bloque Nginx anterior; de lo contrario el backend devolverá `403 Forbidden`.
 4. Si el proxy envía `Host: usage.home.local` o `Host: 127.0.0.1:8080` por HTTP loopback pero el navegador accede por HTTPS externo, asegúrate de configurar `"origin": "https://usage.home.local"` y que el `Host` reenviado coincida con `origin` (o termina TLS antes manteniendo `proxy_set_header Host usage.home.local`) para que el servidor detecte el esquema HTTPS al emitir la cookie `__Host-usage-monitor`.
 
 > [!WARNING]
-> **No combines un proxy inverso con `authMode: "local"`**: el backend comprueba la dirección TCP `RemoteAddr` de la conexión entrante. Detrás de un proxy inverso, `RemoteAddr` será la IP loopback o LAN del proxy, lo que permitiría que clientes externos alcanzaran el panel sin token. Usa siempre `authMode: "token"` detrás de cualquier proxy.
+> **No combines un proxy inverso con `authMode: "local"`**: el backend comprueba la dirección TCP `RemoteAddr` de la conexión entrante. Detrás de un proxy inverso, `RemoteAddr` será la IP loopback o LAN del proxy, lo que permitiría que clientes externos alcanzaran el panel sin aprobación. Usa siempre `authMode: "approval"` detrás de cualquier proxy.
 
-## Tokens permanentes, reutilizables y token estático
+## Aprobación de accesos de navegador
 
-Además del token efímero predeterminado (un solo uso, caducidad de 8 horas), existen tres mecanismos para sesiones duraderas o compartidas entre dispositivos:
+Por defecto (`authMode: "approval"`) no hay credencial que pegar: al abrir `/access`, el navegador crea un pedido, muestra un código corto (`XXXX-XXXX`) y espera. El pedido caduca a los 10 minutos y solo se puede aprobar desde la máquina que ejecuta el servidor.
 
-### Tokens emitidos por CLI (`issue`)
+### Aprobación en la terminal del servidor
 
-```sh
-# Token permanente y reutilizable (no caduca; sesiones de 365d por defecto)
-sudo -u usage-monitor USAGE_MONITOR_CONFIG=/etc/ai-usage-monitor/backend.json \
-  /usr/local/bin/ai-usage-monitor issue --permanent
-
-# Token reutilizable con caducidad de 30 días sin revocar sesiones previas
-sudo -u usage-monitor USAGE_MONITOR_CONFIG=/etc/ai-usage-monitor/backend.json \
-  /usr/local/bin/ai-usage-monitor issue --reusable --ttl 30d --keep
-
-# Token permanente cuya sesión individual dura 90 días por navegador
-sudo -u usage-monitor USAGE_MONITOR_CONFIG=/etc/ai-usage-monitor/backend.json \
-  /usr/local/bin/ai-usage-monitor issue --permanent --ttl 90d
-```
-
-- `--permanent`: emite un token reutilizable sin caducidad (`expiresAt: "never"`, `permanent: true`, `reusable: true`) con sesiones de `365d` por defecto (o `--ttl` si se especifica).
-- `--reusable`: permite múltiples canjes en `/auth/exchange` hasta que caduque.
-- `--ttl <duración>`: admite unidades Go (`h`, `m`, `s`) y sufijos `d` (`24h`) o `w` (`7d`), p. ej. `24h`, `2w`, `30d`, `365d`.
-- `--keep`: conserva los tokens de acceso y las sesiones ya activas en SQLite.
-
-### Token estático en configuración (`accessToken` / `ACCESS_TOKEN`)
-
-Para despliegues declarativos (sin ejecutar `issue` tras crear la base de datos), configura un secreto aleatorio de 43 caracteres base64url distinto de `ingestKey` y `gatewayKey`:
-
-```json
-{
-  "origin": "https://usage.example.com",
-  "accessToken": "<43-char-base64url-secret>",
-  "sessionTtl": "30d"
-}
-```
-
-- `accessToken` (`ACCESS_TOKEN`) es reutilizable y permanece válido mientras siga en la configuración; al canjearse en `/auth/exchange` crea una sesión con duración `sessionTtl` (`SESSION_TTL`), o `365d` por defecto si `sessionTtl` está vacío.
-- `sessionTtl` (`SESSION_TTL`) también define la duración de sesión por defecto para tokens emitidos sin `--ttl` ni `--permanent`.
-- Tanto `backend.json` y las variables de entorno (`config.LoadWithOverrides`) como `machine.key` (`security.NewSealer`) se leen únicamente al arranque. Por ello, rotar o eliminar `accessToken` de `backend.json` / `ACCESS_TOKEN`, o eliminar `machine.key`, **requiere reiniciar el servidor** para surtir efecto; para invalidar de inmediato sesiones ya abiertas en SQLite puedes ejecutar `revoke` (o eliminar `machine.key` y reiniciar el servicio).
-
-## Modo sin token en red local (`AUTH_MODE=local`)
-
-Para entornos privados donde no quieras introducir un token desde la red local:
+- **Con TTY** (`./bin/ai-usage-monitor` en una terminal interactiva): por cada pedido nuevo aparece `[acceso] Navegador <IP> solicita acceso (código <código>). ¿Permitir? [s/n]`.
+- **Sin TTY** (systemd, contenedor o SSH sin terminal interactiva): el log indica que hay que aprobar manualmente y puedes usar los subcomandos desde la misma máquina, con la misma configuración y base de datos:
 
 ```sh
-# Activa el modo sin token conservando el bindAddr / BIND_ADDR configurado
+# Lista pedidos pendientes (código, IP y caducidad)
+sudo -u usage-monitor USAGE_MONITOR_CONFIG=/etc/ai-usage-monitor/backend.json \
+  /usr/local/bin/ai-usage-monitor requests
+
+# Aprueba o deniega un pedido concreto
+sudo -u usage-monitor USAGE_MONITOR_CONFIG=/etc/ai-usage-monitor/backend.json \
+  /usr/local/bin/ai-usage-monitor approve ABCD2345
+sudo -u usage-monitor USAGE_MONITOR_CONFIG=/etc/ai-usage-monitor/backend.json \
+  /usr/local/bin/ai-usage-monitor deny ABCD2345
+
+# Revoca todas las sesiones y pedidos pendientes
+sudo -u usage-monitor USAGE_MONITOR_CONFIG=/etc/ai-usage-monitor/backend.json \
+  /usr/local/bin/ai-usage-monitor revoke
+```
+
+Estos comandos abren directamente `usage.db` y `machine.key`, así que deben ejecutarse como el usuario propietario de `/var/lib/ai-usage-monitor` (`usage-monitor`) o con permisos de lectura/escritura sobre esos archivos. `approve`/`deny` aceptan el código con o sin guion y en minúsculas.
+
+### Vida útil y cookies
+
+- El pedido pendiente caduca a los 10 minutos; como máximo se acumulan 20 pedidos pendientes y cada IP puede crear 20 pedidos por minuto.
+- Tras la aprobación, el navegador que pidió acceso canjea la sesión una sola vez. La sesión **no caduca**: permanece válida hasta `revoke` o hasta cerrar sesión, y la cookie de sesión dura hasta un año.
+- La cookie de pedido `usage-monitor-request` (`Path=/auth`, `HttpOnly`, `SameSite=Strict`) ata la aprobación al navegador que la solicitó; la cookie de sesión es `__Host-usage-monitor` en HTTPS/loopback y `usage-monitor` en HTTP plano de LAN.
+- `AUTH_MODE=local` (o `--local`/`--no-token`) es un bypass explícito: los clientes de red local entran sin aprobación. Úsalo solo en redes de confianza.
+
+### Actualización desde versiones con token
+
+Al actualizar desde una versión con tokens de acceso, los tokens emitidos por CLI o configurados de forma estática ya no se pueden canjear: la ruta de canje ya no existe y la tabla `accesses` se elimina al abrir la base de datos. Las sesiones antiguas solo siguen siendo válidas si su fila de `sessions` no había caducado; para empezar limpio ejecuta `revoke` y vuelve a aprobar cada navegador.
+
+## Modo local sin aprobación en red local (`AUTH_MODE=local`)
+
+Para entornos privados donde no quieras aprobar cada navegador desde la red local:
+
+```sh
+# Activa el modo local sin aprobación conservando el bindAddr / BIND_ADDR configurado
 # (por defecto 127.0.0.1; si backend.json o BIND_ADDR fijan p. ej. 0.0.0.0, lo mantiene)
 ./bin/ai-usage-monitor --local
 
@@ -201,28 +198,30 @@ O mediante configuración/variables de entorno (`AUTH_MODE=local`, `BIND_ADDR=0.
 
 Qué hace exactamente el modo `local`:
 
-- `GET /auth/session` responde `200` con `{"authMode":"local","tokenRequired":false,"csrf":"","expiresAt":""}` sin requerir cookie ni canje de token.
+- `GET /auth/session` responde `200` con `{"authMode":"local","csrf":""}` sin requerir cookie ni aprobación.
 - El frontend carga directamente `/` sin redirigir a `/access` y oculta el botón **Cerrar sesión**.
 - Todo el tráfico pasa por la comprobación `IsLocalNetworkAddr(r.RemoteAddr)` (en el perímetro HTTP, autenticación, SSE y manejador 404): solo acepta loopback (`127.0.0.0/8`, `::1`), direcciones privadas RFC1918 (`10/8`, `172.16/12`, `192.168/16`), link-local unicast (`169.254/16`, `fe80::/10`) y IPv6 ULA (`fc00::/7`). Cualquier IP pública o externa es rechazada con `403 Forbidden`.
 - Las rutas de ingesta local (`POST /api/ingest`, `POST /api/agents/register`, `POST /api/hooks/{agent}`) siguen exigiendo `Authorization: Bearer <INGEST_KEY>` y, en modo `local`, también quedan restringidas a `RemoteAddr` de red local.
 
 > [!CAUTION]
-> **Advertencias de seguridad del modo sin token (`AUTH_MODE=local`)**:
+> **Advertencias de seguridad del modo local sin aprobación (`AUTH_MODE=local`)**:
 > - Cualquier usuario o dispositivo conectado a la misma red local (o cuenta local en la máquina) podrá consultar todas las métricas, sesiones y costes sin credenciales.
-> - **Nunca** expongas una instancia en modo `local` mediante redirección de puertos del router, túneles públicos (Cloudflare Tunnel, ngrok, Tailscale Funnel) ni proxies inversos externos: el servidor vería la IP local del túnel/proxy y concedería acceso sin token a Internet.
-> - Aunque no haya token de sesión, la política de `Origin`, el bloqueo de `Sec-Fetch-Site: cross-site`, el rechazo de cabeceras de proxy y la CSP estricta siguen activos para impedir que sitios web externos en tu navegador lean el panel local.
+> - **Nunca** expongas una instancia en modo `local` mediante redirección de puertos del router, túneles públicos (Cloudflare Tunnel, ngrok, Tailscale Funnel) ni proxies inversos externos: el servidor vería la IP local del túnel/proxy y concedería acceso sin aprobación a Internet.
+> - Aunque no haya aprobación de sesión, la política de `Origin`, el bloqueo de `Sec-Fetch-Site: cross-site`, el rechazo de cabeceras de proxy y la CSP estricta siguen activos para impedir que sitios web externos en tu navegador lean el panel local.
 
 ## Operación y copias de seguridad
 
-Emitir o revocar accesos desde una sesión administrativa:
+Aprobar pedidos o revocar accesos desde una sesión administrativa:
 
 ```sh
-sudo -u usage-monitor USAGE_MONITOR_CONFIG=/etc/ai-usage-monitor/backend.json /usr/local/bin/ai-usage-monitor issue
+sudo -u usage-monitor USAGE_MONITOR_CONFIG=/etc/ai-usage-monitor/backend.json /usr/local/bin/ai-usage-monitor requests
+sudo -u usage-monitor USAGE_MONITOR_CONFIG=/etc/ai-usage-monitor/backend.json /usr/local/bin/ai-usage-monitor approve ABCD2345
+sudo -u usage-monitor USAGE_MONITOR_CONFIG=/etc/ai-usage-monitor/backend.json /usr/local/bin/ai-usage-monitor deny ABCD2345
 sudo -u usage-monitor USAGE_MONITOR_CONFIG=/etc/ai-usage-monitor/backend.json /usr/local/bin/ai-usage-monitor revoke
 ```
 
-- `issue` (sin `--keep`) revoca únicamente los tokens y sesiones almacenados en SQLite (`accesses`/`sessions`) y genera un token de un solo uso válido durante 8 horas (usa `--permanent`, `--reusable`, `--ttl` o `--keep` según necesidad); **no** deshabilita un `accessToken` estático configurado en `backend.json` o `ACCESS_TOKEN` (para ello debes rotarlo o eliminarlo y reiniciar el servidor, además de ejecutar `revoke` —o eliminar `machine.key` y reiniciar— para cerrar sesiones activas).
-- `revoke` elimina todos los tokens emitidos en SQLite, cierra sesiones activas y revoca de inmediato los flujos SSE (`event: expired`).
-- Borrar `/var/lib/ai-usage-monitor/machine.key` y reiniciar el servicio invalida de inmediato todas las sesiones y tokens sellados.
+- `requests` lista los pedidos pendientes con código, IP y caducidad; `approve`/`deny` deciden uno concreto.
+- `revoke` elimina todas las sesiones y pedidos pendientes de SQLite, cierra sesiones activas y revoca de inmediato los flujos SSE (`event: expired`).
+- Borrar `/var/lib/ai-usage-monitor/machine.key` y reiniciar el servicio invalida de inmediato todas las sesiones selladas.
 - Usa `sqlite3 /var/lib/ai-usage-monitor/usage.db ".backup '/ruta/backup.db'"` para copias consistentes con WAL activo.
 - Comprueba el estado del servicio con `sudo systemctl status ai-usage-monitor`.

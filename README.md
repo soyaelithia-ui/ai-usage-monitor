@@ -8,7 +8,7 @@
 
 Panel autoalojado y privado para observar el consumo de agentes de IA en tiempo real. Incluye métricas por respuesta, gráficas por agente y modelo, desglose de caché y razonamiento y una estimación decimal exacta del coste equivalente de API.
 
-Compila en un **único binario Go puro (sin CGo)** que embebe el frontend compilado en **Svelte 5** mediante `go:embed`, persistencia **SQLite WAL** pura en Go (`modernc.org/sqlite`) y actualizaciones en directo por **Server-Sent Events (SSE)**. El panel, las API y el flujo de eventos requieren autenticación por defecto (con modo opcional sin token restringido a red local) y nunca almacenan el contenido de tus conversaciones.
+Compila en un **único binario Go puro (sin CGo)** que embebe el frontend compilado en **Svelte 5** mediante `go:embed`, persistencia **SQLite WAL** pura en Go (`modernc.org/sqlite`) y actualizaciones en directo por **Server-Sent Events (SSE)**. El panel, las API y el flujo de eventos requieren autenticación por defecto mediante aprobación en la terminal del servidor (con modo opcional `local` sin aprobación restringido a red local) y nunca almacenan el contenido de tus conversaciones.
 
 ## Funciones principales
 
@@ -21,7 +21,7 @@ Compila en un **único binario Go puro (sin CGo)** que embebe el frontend compil
 - **Autodetección y auto-registro**: descubre localmente 8 tecnologías (`codex`, `opencode`, `claude`, `antigravity`, `gemini`, `cursor`, `copilot`, `hermes`) sin exponer rutas locales y admite autorregistro HTTP y declaración automática de tarifas (`POST /api/ingest`, `POST /api/agents/register`) más resolución opcional contra fuentes públicas verificables (`models.dev`, LiteLLM, OpenRouter) en caché local.
 - **Hooks nativos y cuotas en tiempo real**: compatibilidad nativa y **no bloqueante** con los hooks de **Antigravity** (`metadata.user_markdown` con 0 tokens al modelo), **Codex CLI**, **Claude Code** (hooks + `statusLine`), **Gemini CLI**, **Cursor** y **GitHub Copilot CLI** mediante `ai-usage-monitor hook`, instalador idempotente (`ai-usage-monitor hooks install`) y endpoint local `POST /api/hooks/{agent}`.
 - **Respaldo interno silencioso**: múltiples tokenizadores ocultos en Go puro (sin CGo) para texto visible sin contadores nativos, guardados aparte para conciliación y nunca sumados al consumo nativo ni expuestos en la UI o API pública.
-- **Seguridad perimetral**: token de un solo uso de 8 h por defecto sellado con `machine.key` (HMAC-SHA256) —o tokens permanentes/reutilizables/TTL configurable y modo opcional sin token restringido a red local (`AUTH_MODE=local`)—, cookie `__Host-usage-monitor` (`Secure`, o `usage-monitor` en HTTP plano sobre LAN), CSRF sincronizado, rechazo de cabeceras de proxy/traversals/escáneres y CSP estricta sin estilos inline.
+- **Seguridad perimetral**: acceso al navegador mediante aprobación humana en la terminal de la máquina (pedido efímero de 10 min ligado al navegador y sesión sin caducidad sellada con `machine.key` (HMAC-SHA256)), con modo `AUTH_MODE=local` explícito para red local, cookie `__Host-usage-monitor` (`Secure`, o `usage-monitor` en HTTP plano sobre LAN), CSRF sincronizado, rechazo de cabeceras de proxy/traversals/escáneres y CSP estricta sin estilos inline.
 - **Diseño accesible**: 4 temas (`Obsidiana`, `Zafiro`, `Ámbar`, `Esmeralda`) en modo oscuro y claro con contraste WCAG AA, `tabular-nums`, `font-kerning: none` y respeto a `prefers-reduced-motion`.
 
 ## Requisitos
@@ -53,22 +53,15 @@ cd ..
 CGO_ENABLED=0 go build -o bin/ai-usage-monitor ./cmd/server
 ```
 
-4. Emite un token de acceso (por defecto de un solo uso, caduca en 8 horas y revoca accesos anteriores):
-
-```sh
-./bin/ai-usage-monitor issue
-# Opciones adicionales: --permanent, --reusable, --ttl 30d, --keep
-```
-
-5. Inicia el servidor en loopback (`http://127.0.0.1:8080`) o en red local:
+4. Inicia el servidor en loopback (`http://127.0.0.1:8080`) o en red local:
 
 ```sh
 ./bin/ai-usage-monitor
-# En LAN con token: ./bin/ai-usage-monitor --lan
-# En LAN sin token (solo IPs locales): ./bin/ai-usage-monitor --lan --local
+# En LAN (escucha en 0.0.0.0): ./bin/ai-usage-monitor --lan
+# En LAN sin aprobación (solo IPs locales): ./bin/ai-usage-monitor --lan --local
 ```
 
-Abre `http://127.0.0.1:8080`, introduce el token en `/access` y accede al panel (en modo `--local` / `--no-token` entra directamente sin pasar por `/access`). Para revocar todos los accesos y cerrar sesiones SSE activas:
+5. Abre `http://127.0.0.1:8080`: el navegador te llevará a `/access`, mostrará un código de solicitud y esperará. Apruébalo en la terminal del servidor (prompt interactivo o `./bin/ai-usage-monitor approve <código>`) y accede al panel (en modo `--local` / `--no-token` entra directamente sin pasar por `/access`). Para revocar todos los accesos y cerrar sesiones SSE activas:
 
 ```sh
 ./bin/ai-usage-monitor revoke
@@ -89,10 +82,8 @@ chmod 600 ~/.config/ai-usage-monitor/backend.json
 | `USAGE_MONITOR_CONFIG`      | —                           | Ruta al archivo JSON de configuración (por defecto `$XDG_CONFIG_HOME/ai-usage-monitor/backend.json`).                     |
 | `PORT`                      | `backendPort`               | Puerto HTTP de escucha (por defecto `8080`).                                                                              |
 | `BIND_ADDR`                 | `bindAddr`                  | Dirección IP de escucha (por defecto `127.0.0.1`; cualquier IP no-loopback activa automáticamente `ALLOW_LAN`).           |
-| `AUTH_MODE`                 | `authMode`                  | Modo de autenticación: `token` (por defecto) o `local` (acepta `lan`, `no-token`, `local-no-token`; solo IPs de red local). |
+| `AUTH_MODE`                 | `authMode`                  | Modo de autenticación: `approval` (por defecto, aprobación en terminal) o `local` (sin aprobación; acepta `lan`, `no-token`, `local-no-token`; solo IPs de red local). |
 | `ALLOW_LAN`                 | `allowLan`                  | Habilita orígenes HTTP de red local/privada y `*.local` (`false` por defecto; automático con `AUTH_MODE=local` o LAN bind). |
-| `ACCESS_TOKEN`              | `accessToken`               | Token estático opcional de 43 caracteres base64url (distinto de `gatewayKey` e `ingestKey`, reutilizable y sin caducidad). |
-| `SESSION_TTL`               | `sessionTtl`                | Duración de sesión por defecto (p. ej. `24h`, `30d`, `365d`, `2w`); en `ACCESS_TOKEN` por defecto `365d`.                 |
 | `DB_PATH`                   | `db`                        | Ruta de la base SQLite WAL (por defecto `./data/usage.db`).                                                               |
 | `USAGE_MONITOR_MACHINE_KEY` | —                           | Ruta opcional de `machine.key` (por defecto junto a `DB_PATH`, permisos `0600`).                                          |
 | `ORIGIN`                    | `origin`                    | Origen principal (`https://…`, HTTP en loopback, o HTTP en red local cuando `ALLOW_LAN=true`).                            |
@@ -119,19 +110,22 @@ chmod 600 ~/.config/ai-usage-monitor/backend.json
 > [!NOTE]
 > Si `INGEST_KEY` no está configurado, el binario genera en memoria un secreto efímero de 256 bits y mantiene cerrados los endpoints de ingesta HTTP hasta que configures una clave explícita.
 
-### Tokens permanentes, reutilizables y caducidad
+### Aprobación de acceso en la terminal
 
-Por defecto, `./bin/ai-usage-monitor issue` revoca accesos/sesiones anteriores y emite un token de un solo uso válido durante 8 horas. Puedes personalizar la emisión mediante flags o configuración estática:
+Por defecto (`AUTH_MODE=approval`) no hay credencial que pegar: al abrir `/access`, el navegador crea un pedido de acceso y muestra un código corto (`XXXX-XXXX`). El pedido caduca a los 10 minutos y nunca se aprueba a sí mismo: la aprobación ocurre en una terminal de la máquina que ejecuta el servidor.
 
-- `issue --permanent`: genera un token reutilizable que nunca caduca (`expiresAt: "never"`, `permanent: true`, `reusable: true`) y crea sesiones de `365d` por defecto (o la duración indicada en `--ttl`).
-- `issue --reusable`: permite múltiples canjes en `/auth/exchange` hasta la caducidad del token.
-- `issue --ttl <duración>`: fija la caducidad del token y de la sesión resultante (acepta unidades Go como `24h` y sufijos `d`/`w` como `30d`, `365d`, `2w`). Combinado con `--permanent`, el token no caduca y cada sesión dura `<duración>`.
-- `issue --keep`: conserva los tokens y sesiones activas existentes al emitir uno nuevo.
-- `ACCESS_TOKEN` / `accessToken` + `SESSION_TTL` / `sessionTtl`: define un token estático de 43 caracteres base64url en configuración/entorno (distinto de `GATEWAY_KEY` e `INGEST_KEY`). Cuando se canjea en `/auth/exchange`, crea una sesión con duración `SESSION_TTL` (o `365d` si no se define). `SESSION_TTL` también sirve como duración de sesión por defecto para tokens emitidos sin `--ttl` ni `--permanent`.
+- **Con TTY en el servidor**: un prompt interactivo muestra IP y código de cada pedido nuevo y pregunta `¿Permitir? [s/n]`.
+- **Sin TTY** (systemd, contenedor o servidor remoto), gestiona los pedidos desde esa máquina:
+  - `./bin/ai-usage-monitor requests`: lista los pedidos pendientes con código, IP y caducidad.
+  - `./bin/ai-usage-monitor approve <código>` / `deny <código>`: aprueba o deniega un pedido concreto.
+  - `./bin/ai-usage-monitor revoke`: revoca todas las sesiones y pedidos pendientes (cierra también los flujos SSE).
+- Tras la aprobación, el navegador que hizo el pedido canjea la sesión una sola vez. La sesión **no caduca**: vive hasta `revoke` o hasta cerrar sesión, y la cookie del navegador dura hasta un año.
 
-### Modo sin token y acceso en red local (LAN)
+`AUTH_MODE=local` (o `--local` / `--no-token`) es un bypass explícito: los clientes de red local entran sin aprobación. Úsalo solo en redes de confianza.
 
-Para exponer el panel en tu red local o acceder sin pantalla `/access`:
+### Modo local (sin aprobación) y acceso en red local (LAN)
+
+Para exponer el panel en tu red local o entrar sin esperar la aprobación:
 
 - **Flags CLI de arranque**:
   - `--lan`: vincula el servidor a `0.0.0.0` (salvo que indiques `--bind <ip>`) y habilita `ALLOW_LAN=true` para aceptar orígenes HTTP privados/locales (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`, `fc00::/7`, `fe80::/10`, loopback y `*.local` mDNS).
@@ -175,10 +169,13 @@ curl -X POST http://127.0.0.1:8080/api/ingest \
 | Endpoint                    | Autenticación                     | Función                                                                                                        |
 | --------------------------- | --------------------------------- | -------------------------------------------------------------------------------------------------------------- |
 | `GET /health`               | Pública                           | Comprobación de salud del binario.                                                                             |
-| `GET /access`               | Pública                           | Pantalla de acceso para canje de token.                                                                        |
+| `GET /access`               | Pública                           | Pantalla de acceso: crea el pedido, muestra el código y espera la aprobación.                                   |
 | `GET /favicon.svg`          | Pública                           | Icono SVG de la aplicación (disponible sin autenticación para `/access` y el panel).                            |
-| `POST /auth/exchange`       | Pública (limitada)                | Canje de token (único, reutilizable/permanente o `ACCESS_TOKEN`) por cookie + `{authMode, tokenRequired, permanent, csrf, expiresAt}`. |
-| `GET /auth/session`         | Cookie de sesión / LAN en `local` | Devuelve `{authMode, tokenRequired, csrf, expiresAt}` (`200` sin cookie para IP local en `AUTH_MODE=local`; `403` si IP externa). |
+| `POST /auth/request`        | Pública (limitada)                | Crea o reanuda el pedido de acceso del navegador y devuelve `{status, code, expiresAt}`.                        |
+| `GET /auth/request`         | Pública                           | Estado del pedido ligado a la cookie `usage-monitor-request`.                                                   |
+| `DELETE /auth/request`      | Pública                           | Cancela el pedido pendiente de este navegador.                                                                  |
+| `POST /auth/claim`          | Pública (cookie de pedido)        | Canjea un pedido aprobado por la cookie de sesión (un solo uso) y devuelve `{authMode, csrf}`.                  |
+| `GET /auth/session`         | Cookie de sesión / LAN en `local` | Devuelve `{authMode, csrf}` (`200` sin cookie para IP local en `AUTH_MODE=local`; `403` si IP externa). |
 | `POST /auth/logout`         | Sesión + CSRF / LAN en `local`    | Cierre de sesión y revocación inmediata de SSE (`200 {"ok":true}` en `AUTH_MODE=local` para IP local).         |
 | `GET /api/analytics`        | Cookie de sesión                  | Totales, 60 cubos temporales, tarjetas de agentes y desglose por modelo.                                       |
 | `GET /api/events`           | Cookie de sesión                  | Historial paginado y opciones de filtro de la ventana seleccionada.                                            |
