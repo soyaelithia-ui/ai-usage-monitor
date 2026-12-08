@@ -1,49 +1,167 @@
 <script lang="ts">
-  import { exchangeToken } from '../lib/api';
-  import type { SessionStatus } from '../lib/types';
+  import { onMount } from 'svelte';
+  import { cancelAccess, claimAccess, fetchAccessRequest, requestAccess } from '../lib/api';
+  import type { AccessRequest, AccessRequestStatus, SessionStatus } from '../lib/types';
 
   interface Props {
     initialNotice?: string;
-    onAuthenticated: (csrf: string, expiresAt: string, session?: SessionStatus) => void;
+    onAuthenticated: (csrf: string, session: SessionStatus) => void;
   }
 
   let { initialNotice = '', onAuthenticated }: Props = $props();
 
-  let token = $state('');
-  let errorMsg = $state('');
-  let submitting = $state(false);
+  type Phase = 'requesting' | 'claiming' | 'cancelled' | 'error' | AccessRequestStatus;
 
-  const TOKEN_RE = /^[A-Za-z0-9_-]{43}$/;
+  const POLL_MS = 1500;
+
+  let phase = $state<Phase>('requesting');
+  let code = $state('');
+  let errorMsg = $state('');
+  let notice = $state('');
+
+  let timer: ReturnType<typeof setInterval> | null = null;
+  let stopped = false;
+  let polling = false;
+  let claiming = false;
+  let seq = 0;
+
+  const formattedCode = $derived(
+    code.length === 8 ? `${code.slice(0, 4)}-${code.slice(4)}` : code,
+  );
+
+  const stateMessage = $derived(
+    phase === 'denied'
+      ? 'La solicitud fue denegada desde la terminal del servidor.'
+      : phase === 'expired'
+        ? 'La solicitud caducó antes de ser aprobada.'
+        : phase === 'claimed'
+          ? 'La solicitud ya fue utilizada. Pedí una nueva.'
+          : phase === 'cancelled'
+            ? 'Solicitud cancelada.'
+            : phase === 'error'
+              ? 'No se pudo completar la solicitud.'
+              : 'La solicitud ya no está disponible.',
+  );
 
   $effect(() => {
-    if (initialNotice) {
-      errorMsg = initialNotice;
-    }
+    if (initialNotice) notice = initialNotice;
   });
 
-  async function handleSubmit(e: SubmitEvent) {
-    e.preventDefault();
-    errorMsg = '';
-    const candidate = token.trim();
-    token = '';
-    if (!TOKEN_RE.test(candidate)) {
-      errorMsg = 'Formato inválido: el token debe tener 43 caracteres base64url.';
-      return;
+  onMount(() => {
+    void startRequest();
+    return () => {
+      stopped = true;
+      stopPolling();
+    };
+  });
+
+  function errorMessage(err: unknown): string {
+    return err instanceof Error ? err.message : 'No se pudo completar la solicitud';
+  }
+
+  function stopPolling(): void {
+    if (timer !== null) {
+      clearInterval(timer);
+      timer = null;
     }
-    submitting = true;
+  }
+
+  function startPolling(): void {
+    if (timer !== null || stopped) return;
+    timer = setInterval(() => {
+      void poll();
+    }, POLL_MS);
+  }
+
+  function applyRequest(req: AccessRequest): void {
+    if (stopped) return;
+    if (req.code) code = req.code;
+    switch (req.status) {
+      case 'pending':
+        phase = 'pending';
+        startPolling();
+        break;
+      case 'approved':
+        stopPolling();
+        void claim();
+        break;
+      case 'denied':
+      case 'expired':
+      case 'claimed':
+        stopPolling();
+        phase = req.status;
+        break;
+      case 'none':
+        stopPolling();
+        phase = 'error';
+        errorMsg = 'La solicitud ya no existe. Volvé a intentarlo.';
+        break;
+    }
+  }
+
+  async function startRequest(): Promise<void> {
+    const mySeq = ++seq;
+    stopPolling();
+    code = '';
+    errorMsg = '';
+    phase = 'requesting';
     try {
-      const sess = await exchangeToken(candidate);
-      onAuthenticated(sess.csrf, sess.expiresAt, sess);
+      const req = await requestAccess();
+      if (mySeq !== seq || stopped) return;
+      applyRequest(req);
     } catch (err) {
-      errorMsg = err instanceof Error ? err.message : 'No se pudo autenticar la sesión';
+      if (mySeq !== seq || stopped) return;
+      phase = 'error';
+      errorMsg = errorMessage(err);
+    }
+  }
+
+  async function poll(): Promise<void> {
+    if (polling || stopped) return;
+    const mySeq = seq;
+    polling = true;
+    try {
+      const req = await fetchAccessRequest();
+      if (mySeq !== seq || stopped) return;
+      applyRequest(req);
+    } catch (err) {
+      if (mySeq === seq && !stopped) errorMsg = errorMessage(err);
     } finally {
-      submitting = false;
+      polling = false;
+    }
+  }
+
+  async function claim(): Promise<void> {
+    if (claiming || stopped) return;
+    claiming = true;
+    phase = 'claiming';
+    errorMsg = '';
+    try {
+      const sess = await claimAccess();
+      onAuthenticated(sess.csrf, sess);
+    } catch (err) {
+      phase = 'error';
+      errorMsg = errorMessage(err);
+    } finally {
+      claiming = false;
+    }
+  }
+
+  async function cancel(): Promise<void> {
+    seq++;
+    stopPolling();
+    try {
+      await cancelAccess();
+      phase = 'cancelled';
+      errorMsg = '';
+    } catch (err) {
+      errorMsg = errorMessage(err);
     }
   }
 </script>
 
 <div class="access-shell">
-  <main class="access-card">
+  <main class="access-card" id="access-view">
     <div class="access-brand">
       <span class="brand-mark" aria-hidden="true">
         <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
@@ -53,27 +171,45 @@
       <span>AI Usage Monitor</span>
     </div>
 
-    <h1>Iniciar sesión</h1>
+    <h1>Solicitar acceso</h1>
 
-    <form id="access-form" onsubmit={handleSubmit} novalidate>
-      <label for="token">Token de acceso</label>
-      <input
-        id="token"
-        name="token"
-        type="password"
-        autocomplete="current-password"
-        required
-        spellcheck="false"
-        maxlength="64"
-        aria-describedby="token-hint"
-        bind:value={token}
-        placeholder="Introduce tu clave de acceso"
-      />
-      <button type="submit" class="access-cta" disabled={submitting}>
-        {submitting ? 'Verificando…' : 'Abrir mi panel'}
-      </button>
-      <p id="error" class="access-error" role="alert" aria-live="assertive">{errorMsg}</p>
-      <small id="token-hint" class="muted-text">Admite tokens de un solo uso, con TTL o permanentes.</small>
-    </form>
+    {#if notice}
+      <p class="access-notice" role="status">{notice}</p>
+    {/if}
+
+    {#if phase === 'requesting'}
+      <p class="muted-text">Preparando la solicitud…</p>
+    {:else if phase === 'pending' || phase === 'approved' || phase === 'claiming'}
+      <p class="access-lead">
+        Un operador debe aprobar este navegador desde la terminal de la máquina que corre el servidor.
+      </p>
+
+      <div class="access-code-block">
+        <span class="access-code-label">Código de solicitud</span>
+        <code class="access-code">{formattedCode}</code>
+      </div>
+
+      <p class="muted-text">
+        En la terminal ejecutá <code>ai-usage-monitor approve {formattedCode}</code> o respondé al
+        prompt interactivo.
+      </p>
+
+      {#if phase === 'claiming'}
+        <p class="muted-text">Aprobado. Abriendo tu panel…</p>
+      {:else}
+        <p class="muted-text access-wait">
+          <span class="access-pulse" aria-hidden="true"></span> Esperando aprobación…
+        </p>
+      {/if}
+
+      {#if phase === 'pending'}
+        <button type="button" class="access-secondary" onclick={cancel}>Cancelar</button>
+      {/if}
+    {:else}
+      <p class="access-state" role="status">{stateMessage}</p>
+      <button type="button" class="access-cta" onclick={startRequest}>Solicitar de nuevo</button>
+    {/if}
+
+    <p id="error" class="access-error" role="alert" aria-live="assertive">{errorMsg}</p>
   </main>
 </div>

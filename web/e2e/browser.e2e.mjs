@@ -122,12 +122,6 @@ async function main() {
     CODEX_ROOT: codexRoot,
   };
 
-  const issueToken = () => {
-    const out = execFileSync(BINARY_PATH, ['issue'], { env, encoding: 'utf8' });
-    return JSON.parse(out).token;
-  };
-
-  issueToken();
   const proc = spawn(BINARY_PATH, [], { env, stdio: ['ignore', 'pipe', 'pipe'] });
   let stderr = '';
   proc.stderr.on('data', (d) => {
@@ -155,7 +149,6 @@ async function main() {
     });
 
     const authAndLoad = async (viewport, reducedMotion = 'no-preference') => {
-      const token = issueToken();
       const ctx = await browser.newContext({ viewport, userAgent: CHROME_UA, reducedMotion });
       const page = await ctx.newPage();
       const pageErrors = [];
@@ -184,7 +177,7 @@ async function main() {
       });
 
       await page.goto(origin + '/', { waitUntil: 'domcontentloaded' });
-      await page.waitForSelector('#access-form', { timeout: 15_000 });
+      await page.waitForSelector('#access-view', { timeout: 15_000 });
       assert.ok(page.url().endsWith('/access'), `Expected redirect to /access, got ${page.url()}`);
 
       // Verify favicon link tag points to /favicon.svg (not codex.svg or openai.svg) before login
@@ -192,15 +185,11 @@ async function main() {
       assert.equal(accessIconHref, '/favicon.svg', `Expected link[rel="icon"] to be /favicon.svg, got ${accessIconHref}`);
       assert.ok(!accessIconHref?.includes('codex.svg') && !accessIconHref?.includes('openai.svg'));
 
-      // Invalid token validation
-      await page.getByLabel('Token de acceso').fill('invalid-short-token');
-      await page.getByRole('button', { name: 'Abrir mi panel' }).click();
-      await page.locator('#error').waitFor({ state: 'visible' });
-      assert.match(await page.locator('#error').textContent(), /43 caracteres/);
-
-      // Valid token exchange
-      await page.getByLabel('Token de acceso').fill(token);
-      await page.getByRole('button', { name: 'Abrir mi panel' }).click();
+      // The browser waits with a grouped 8-character code; approval happens in the server terminal.
+      await page.locator('.access-code').waitFor({ state: 'visible', timeout: 15_000 });
+      const groupedCode = (await page.locator('.access-code').textContent()).trim();
+      assert.match(groupedCode, /^[A-Z2-9]{4}-[A-Z2-9]{4}$/, `Expected grouped request code, got ${groupedCode}`);
+      execFileSync(BINARY_PATH, ['approve', groupedCode.replace('-', '')], { env, encoding: 'utf8' });
       await page.waitForSelector('.live-dot-inline.on', { timeout: 10_000 });
       assert.equal(new URL(page.url()).pathname, '/');
       const appIconHref = await page.locator('link[rel="icon"]').getAttribute('href');
@@ -466,7 +455,7 @@ async function main() {
 
     // Logout via UI and verify redirect to /access + telemetry cleared
     await page.locator('button[aria-label="Cerrar sesión"]').click();
-    await page.waitForSelector('#access-form', { timeout: 5_000 });
+    await page.waitForSelector('#access-view', { timeout: 5_000 });
     assert.ok(page.url().endsWith('/access'));
     assert.equal(await page.locator('.stat').count(), 0);
     assert.deepEqual(pageErrors, [], `Desktop pageErrors: ${pageErrors.join('; ')}`);
@@ -520,7 +509,7 @@ async function main() {
 
     // Verify live server-side revocation closes SSE and returns browser to /access
     execFileSync(BINARY_PATH, ['revoke'], { env });
-    await mPage.waitForSelector('#access-form', { timeout: 5_000 });
+    await mPage.waitForSelector('#access-view', { timeout: 5_000 });
     assert.ok(mPage.url().endsWith('/access'));
     assert.equal(await mPage.locator('.stat').count(), 0);
 
@@ -529,38 +518,36 @@ async function main() {
     await mCtx.close();
 
     // ------------------------------------------------------------------
-    // 3. Phase 2a: Permanent/reusable token works across two separate browser contexts
+    // 3. Phase 2a: terminal denial leaves the browser in a retryable state,
+    //    and a second request can still be approved afterwards.
     // ------------------------------------------------------------------
-    const permOut = execFileSync(BINARY_PATH, ['issue', '--permanent'], { env, encoding: 'utf8' });
-    const permPayload = JSON.parse(permOut);
-    const permToken = permPayload.token;
-    assert.ok(permToken && permToken.length === 43, 'issue --permanent must emit a 43-char token');
-    assert.equal(permPayload.permanent, true, 'issue --permanent must report permanent: true');
+    const denyCtx = await browser.newContext({ viewport: { width: 1440, height: 900 }, userAgent: CHROME_UA });
+    const denyPage = await denyCtx.newPage();
+    await denyPage.goto(origin + '/', { waitUntil: 'domcontentloaded' });
+    await denyPage.waitForSelector('#access-view', { timeout: 10_000 });
+    await denyPage.locator('.access-code').waitFor({ state: 'visible', timeout: 10_000 });
+    const deniedGrouped = (await denyPage.locator('.access-code').textContent()).trim();
+    execFileSync(BINARY_PATH, ['deny', deniedGrouped.replace('-', '')], { env, encoding: 'utf8' });
 
-    const permCtx1 = await browser.newContext({ viewport: { width: 1440, height: 900 }, userAgent: CHROME_UA });
-    const permPage1 = await permCtx1.newPage();
-    await permPage1.goto(origin + '/', { waitUntil: 'domcontentloaded' });
-    await permPage1.waitForSelector('#access-form', { timeout: 10_000 });
-    await permPage1.getByLabel('Token de acceso').fill(permToken);
-    await permPage1.getByRole('button', { name: 'Abrir mi panel' }).click();
-    await permPage1.waitForSelector('.live-dot-inline.on', { timeout: 10_000 });
-    assert.equal(new URL(permPage1.url()).pathname, '/');
-    assert.equal(await permPage1.locator('button[aria-label="Cerrar sesión"]').count(), 1);
+    await denyPage.waitForSelector('.access-state', { timeout: 10_000 });
+    assert.match(await denyPage.locator('.access-state').textContent(), /denegada/);
+    const retryButton = denyPage.getByRole('button', { name: 'Solicitar de nuevo' });
+    await retryButton.waitFor({ state: 'visible', timeout: 10_000 });
+    await retryButton.click();
 
-    const permCtx2 = await browser.newContext({ viewport: { width: 1440, height: 900 }, userAgent: CHROME_UA });
-    const permPage2 = await permCtx2.newPage();
-    await permPage2.goto(origin + '/', { waitUntil: 'domcontentloaded' });
-    await permPage2.waitForSelector('#access-form', { timeout: 10_000 });
-    await permPage2.getByLabel('Token de acceso').fill(permToken);
-    await permPage2.getByRole('button', { name: 'Abrir mi panel' }).click();
-    await permPage2.waitForSelector('.live-dot-inline.on', { timeout: 10_000 });
-    assert.equal(new URL(permPage2.url()).pathname, '/');
-    await permPage2.waitForFunction(() => document.body.innerText.includes('2 eventos'), { timeout: 10_000 });
-
-    await permPage1.reload({ waitUntil: 'domcontentloaded' });
-    await permPage1.waitForSelector('.live-dot-inline.on', { timeout: 10_000 });
-    await permCtx1.close();
-    await permCtx2.close();
+    await denyPage.waitForFunction(
+      (previous) => {
+        const el = document.querySelector('.access-code');
+        return !!el && el.textContent.trim() !== previous;
+      },
+      deniedGrouped,
+      { timeout: 10_000 },
+    );
+    const approvedGrouped = (await denyPage.locator('.access-code').textContent()).trim();
+    execFileSync(BINARY_PATH, ['approve', approvedGrouped.replace('-', '')], { env, encoding: 'utf8' });
+    await denyPage.waitForSelector('.live-dot-inline.on', { timeout: 10_000 });
+    assert.equal(new URL(denyPage.url()).pathname, '/');
+    await denyCtx.close();
 
     // ------------------------------------------------------------------
     // 4. Phase 2b: Local tokenless mode (AUTH_MODE=local)
@@ -609,7 +596,7 @@ async function main() {
     await localPage.goto(localOrigin + '/', { waitUntil: 'domcontentloaded' });
     await localPage.waitForSelector('.live-dot-inline.on', { timeout: 15_000 });
     assert.equal(new URL(localPage.url()).pathname, '/');
-    assert.equal(await localPage.locator('#access-form').count(), 0, 'Local mode must not show #access-form');
+    assert.equal(await localPage.locator('#access-view').count(), 0, 'Local mode must not show #access-view');
     assert.equal(
       await localPage.locator('button[aria-label="Cerrar sesión"]').count(),
       0,
@@ -664,14 +651,14 @@ async function main() {
     await localPage.goto(localOrigin + '/access', { waitUntil: 'domcontentloaded' });
     await localPage.waitForSelector('.live-dot-inline.on', { timeout: 10_000 });
     assert.equal(new URL(localPage.url()).pathname, '/');
-    assert.equal(await localPage.locator('#access-form').count(), 0);
+    assert.equal(await localPage.locator('#access-view').count(), 0);
 
     assert.deepEqual(localPageErrors, [], `Local mode pageErrors: ${localPageErrors.join('; ')}`);
     assert.deepEqual(localConsoleErrors, [], `Local mode consoleErrors: ${localConsoleErrors.join('; ')}`);
     await localCtx.close();
 
     console.log(
-      'BROWSER E2E AUDIT PASSED: Desktop (1440x900), Mobile (390x844), /favicon.svg, no separate pricing note paragraph, permanent token reuse, local tokenless mode, active-view-only fetches, unified agent ID, semantic History ARIA, zero inline styles/CSP violations, zero tokenizer UI, 8 theme/mode WCAG AA combos, anti-FOUC, SSE live update, <details>, tabular-nums, keyboard focus, reduced-motion, and logout/revocation.',
+      'BROWSER E2E AUDIT PASSED: Desktop (1440x900), Mobile (390x844), /favicon.svg, no separate pricing note paragraph, terminal approval/denial/retry, local tokenless mode, active-view-only fetches, unified agent ID, semantic History ARIA, zero inline styles/CSP violations, zero tokenizer UI, 8 theme/mode WCAG AA combos, anti-FOUC, SSE live update, <details>, tabular-nums, keyboard focus, reduced-motion, and logout/revocation.',
     );
   } catch (err) {
     console.error('Server stderr:\n' + stderr);
