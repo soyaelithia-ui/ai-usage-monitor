@@ -5,7 +5,7 @@ El panel trata las métricas y los identificadores de sesiones como información
 ## Controles
 
 - **Sellado ligado a máquina**: token aleatorio de 256 bits sellado con HMAC-SHA256 usando `machine.key` (`0600`, junto a la base SQLite). Sin esa clave no es posible validar ni forzar tokens o sesiones fuera de línea; borrar `machine.key` y reiniciar el servicio revoca todos los accesos vigentes.
-- **Sesión y CSRF**: token de un solo uso con canje atómico, caducidad de 8 horas desde la emisión, cookie `__Host-usage-monitor` (`Secure`, `HttpOnly`, `SameSite=Strict`) y token CSRF derivado mediante el mismo sellado de máquina.
+- **Sesión y CSRF**: aprobación en la terminal y canje único desde el navegador que inició la solicitud. La sesión dura hasta cerrar sesión o revocarla. En HTTPS se usa una cookie `__Host-usage-monitor` segura. Por compatibilidad, el modo LAN permite HTTP: tanto la cookie de solicitud como la de sesión viajan sin cifrar. Quien intercepte la cookie de sesión puede reutilizarla hasta su revocación. Utiliza HTTPS en redes que no controles.
 - **Revocación SSE inmediata**: al cerrar sesión, caducar o ejecutar `ai-usage-monitor revoke`, el servidor emite `event: expired` y cierra las conexiones SSE activas mientras el cliente limpia el estado y redirige a `/access`.
 - **Perímetro HTTP (`internal/security`)**:
   - Rechazo de secuencias de traversal (`..`, `%2e%2e`, `%252e`, `\`, `%5c`, `\0`, `%00`), colapso de barras iniciales múltiples y respuesta `404` instantánea ante rutas de escaneo (`/.env`, `/.git`, `/wp-login.php`, `/phpmyadmin`, etc.).

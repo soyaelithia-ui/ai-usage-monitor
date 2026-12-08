@@ -80,13 +80,15 @@ func Open(path, machineKeyOverride string, nowFn func() time.Time) (*Store, erro
 		_ = sqlDB.Close()
 		return nil, err
 	}
-	if err := ensureTableColumns(sqlDB, "accesses", []columnMigration{
-		{name: "reusable", ddl: "INTEGER NOT NULL DEFAULT 0"},
-		{name: "permanent", ddl: "INTEGER NOT NULL DEFAULT 0"},
-		{name: "session_ttl_ms", ddl: "INTEGER NOT NULL DEFAULT 0"},
-	}); err != nil {
+	// Access tokens were replaced by terminal-approved browser requests: drop the dead table.
+	if _, err := sqlDB.Exec(`DROP TABLE IF EXISTS accesses`); err != nil {
 		_ = sqlDB.Close()
-		return nil, err
+		return nil, fmt.Errorf("drop legacy accesses: %w", err)
+	}
+
+	if err := syncAccessRequestKey(sqlDB, sealer); err != nil {
+		_ = sqlDB.Close()
+		return nil, fmt.Errorf("sync access request key: %w", err)
 	}
 
 	nowMs := strconv.FormatInt(nowFn().UnixMilli(), 10)

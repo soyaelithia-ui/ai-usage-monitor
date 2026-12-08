@@ -1,7 +1,7 @@
 import { describe, expect, it, beforeEach, afterEach, vi } from 'vitest';
 import { formatCompact, formatExact, formatMoney, pctRatio } from './format';
 import { THEMES, themeStore } from './theme.svelte';
-import { buildFilterQuery, checkSession, exchangeToken } from './api';
+import { buildFilterQuery, checkSession, claimAccess } from './api';
 import { connectTelemetryStream } from './sse';
 import { buildAgentOptions, normalizeAgentId, resolveAgentMeta } from './agents';
 import { requiredEndpointsForTab } from './viewLoader';
@@ -192,11 +192,11 @@ describe('session status and tokenless SSE behavior', () => {
     expect(await checkSession()).toBeNull();
   });
 
-  it('exposes authMode, tokenRequired, and permanent flags from exchangeToken', async () => {
+  it('exposes authMode, tokenRequired, and permanent flags from claimAccess', async () => {
     globalThis.fetch = vi.fn().mockResolvedValueOnce(
       new Response(
         JSON.stringify({
-          authMode: 'token',
+          authMode: 'approval',
           tokenRequired: true,
           permanent: true,
           csrf: 'c2',
@@ -205,9 +205,9 @@ describe('session status and tokenless SSE behavior', () => {
         { status: 200 },
       ),
     );
-    const res = await exchangeToken('A'.repeat(43));
+    const res = await claimAccess();
     expect(res).toEqual({
-      authMode: 'token',
+      authMode: 'approval',
       tokenRequired: true,
       permanent: true,
       csrf: 'c2',

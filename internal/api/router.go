@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"io"
 	"io/fs"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -61,7 +62,10 @@ func NewServer(cfg *config.Config, store *db.Store, broker *sse.Broker, ingestMg
 	r.Get("/health", s.handleHealth)
 
 	// Public authentication & entry endpoints
-	r.Post("/auth/exchange", s.handleAuthExchange)
+	r.Post("/auth/request", s.handleAuthRequest)
+	r.Get("/auth/request", s.handleAuthRequestStatus)
+	r.Delete("/auth/request", s.handleAuthRequestCancel)
+	r.Post("/auth/claim", s.handleAuthClaim)
 	r.Get("/auth/session", s.handleAuthSession)
 	r.Get("/access", s.handleAccessPage)
 
@@ -134,10 +138,16 @@ func (s *Server) Close() {
 func (s *Server) runSessionSweep() {
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
+	cleanup := time.NewTicker(time.Minute)
+	defer cleanup.Stop()
 	for {
 		select {
 		case <-s.stopSweep:
 			return
+		case <-cleanup.C:
+			if err := s.Store.SweepAccessRequests(); err != nil {
+				log.Printf("access request cleanup: %v", err)
+			}
 		case <-ticker.C:
 			for _, hash := range s.Broker.ActiveSessionHashes() {
 				if hash == LocalLANSessionHash {

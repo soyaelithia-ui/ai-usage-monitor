@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"net"
 	"net/netip"
 	"net/url"
@@ -13,7 +12,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/soyaelithia-ui/ai-usage-monitor/internal/security"
 )
@@ -45,8 +43,6 @@ type Config struct {
 	BindAddr           string
 	AuthMode           string
 	AllowLAN           bool
-	AccessToken        string
-	SessionTTL         time.Duration
 	DBPath             string
 	MachineKeyPath     string
 	Origin             string
@@ -85,8 +81,6 @@ type fileConfig struct {
 	BindAddr           string        `json:"bindAddr"`
 	AuthMode           string        `json:"authMode"`
 	AllowLAN           *bool         `json:"allowLan"`
-	AccessToken        string        `json:"accessToken"`
-	SessionTTL         string        `json:"sessionTtl"`
 	GatewayPort        int           `json:"gatewayPort"`
 	GatewayKey         string        `json:"gatewayKey"`
 	IngestKey          string        `json:"ingestKey"`
@@ -131,7 +125,7 @@ func LoadWithOverrides(ov Overrides) (*Config, error) {
 	cfg := &Config{
 		Port:           8080,
 		BindAddr:       "127.0.0.1",
-		AuthMode:       "token",
+		AuthMode:       "approval",
 		DBPath:         "./data/usage.db",
 		PricingSources: []string{"models.dev", "litellm", "openrouter"},
 		RateLimitMax:   600,
@@ -161,16 +155,6 @@ func LoadWithOverrides(ov Overrides) (*Config, error) {
 		}
 		if fc.AllowLAN != nil {
 			cfg.AllowLAN = *fc.AllowLAN
-		}
-		if fc.AccessToken != "" {
-			cfg.AccessToken = fc.AccessToken
-		}
-		if strings.TrimSpace(fc.SessionTTL) != "" {
-			d, err := ParseDuration(fc.SessionTTL)
-			if err != nil {
-				return nil, fmt.Errorf("invalid config sessionTtl: %w", err)
-			}
-			cfg.SessionTTL = d
 		}
 		if fc.DB != "" {
 			cfg.DBPath = resolveRel(fc.DB)
@@ -228,16 +212,6 @@ func LoadWithOverrides(ov Overrides) (*Config, error) {
 			return nil, fmt.Errorf("invalid ALLOW_LAN: %q", v)
 		}
 		cfg.AllowLAN = b
-	}
-	if v := os.Getenv("ACCESS_TOKEN"); v != "" {
-		cfg.AccessToken = v
-	}
-	if v := strings.TrimSpace(os.Getenv("SESSION_TTL")); v != "" {
-		d, err := ParseDuration(v)
-		if err != nil {
-			return nil, fmt.Errorf("invalid SESSION_TTL: %w", err)
-		}
-		cfg.SessionTTL = d
 	}
 	if v := os.Getenv("DB_PATH"); v != "" {
 		cfg.DBPath = v
@@ -396,128 +370,19 @@ func LoadWithOverrides(ov Overrides) (*Config, error) {
 	if cfg.IngestKey != "" && (!secretFormat.MatchString(cfg.IngestKey) || (cfg.GatewayKey != "" && cfg.IngestKey == cfg.GatewayKey)) {
 		return nil, errors.New("invalid independent ingestion credential")
 	}
-	if cfg.AccessToken != "" && (!secretFormat.MatchString(cfg.AccessToken) ||
-		(cfg.GatewayKey != "" && cfg.AccessToken == cfg.GatewayKey) ||
-		(cfg.IngestKey != "" && cfg.AccessToken == cfg.IngestKey)) {
-		return nil, errors.New("invalid static access token credential")
-	}
 	return cfg, nil
 }
 
-// NormalizeAuthMode normalizes AUTH_MODE values to "token" or "local".
+// NormalizeAuthMode normalizes AUTH_MODE values to "approval" or "local".
 func NormalizeAuthMode(raw string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "", "token":
-		return "token", nil
+	case "", "approval":
+		return "approval", nil
 	case "local", "lan", "no-token", "local-no-token":
 		return "local", nil
 	default:
-		return "", fmt.Errorf("invalid auth mode %q (expected token or local)", raw)
+		return "", fmt.Errorf("invalid auth mode %q (expected approval or local)", raw)
 	}
-}
-
-// ParseDuration parses a positive duration string supporting standard Go units
-// as well as "d" (24h) and "w" (7*24h) suffixes such as "30d" or "365d".
-func ParseDuration(raw string) (time.Duration, error) {
-	s := strings.ToLower(strings.TrimSpace(raw))
-	if s == "" {
-		return 0, errors.New("empty duration")
-	}
-	if !strings.ContainsAny(s, "dw") {
-		d, err := time.ParseDuration(s)
-		if err != nil {
-			return 0, err
-		}
-		if d <= 0 {
-			return 0, errors.New("duration must be positive")
-		}
-		if d < time.Millisecond {
-			return 0, errors.New("duration must be at least 1ms")
-		}
-		return d, nil
-	}
-	var total time.Duration
-	for i := 0; i < len(s); {
-		numStart := i
-		hasDigit := false
-		hasDot := false
-		for i < len(s) {
-			ch := s[i]
-			if ch >= '0' && ch <= '9' {
-				hasDigit = true
-				i++
-			} else if ch == '.' && !hasDot {
-				hasDot = true
-				i++
-			} else {
-				break
-			}
-		}
-		if !hasDigit {
-			return 0, fmt.Errorf("invalid duration %q", raw)
-		}
-		numStr := s[numStart:i]
-		unitStart := i
-		for i < len(s) && (s[i] < '0' || s[i] > '9') && s[i] != '.' {
-			i++
-		}
-		unit := s[unitStart:i]
-		if unit == "" {
-			return 0, fmt.Errorf("missing unit in duration %q", raw)
-		}
-		var mult time.Duration
-		switch unit {
-		case "w":
-			mult = 7 * 24 * time.Hour
-		case "d":
-			mult = 24 * time.Hour
-		default:
-			part, err := time.ParseDuration(numStr + unit)
-			if err != nil {
-				return 0, fmt.Errorf("invalid duration %q: %w", raw, err)
-			}
-			if part <= 0 {
-				return 0, fmt.Errorf("invalid non-positive duration %q", raw)
-			}
-			if total > math.MaxInt64-part {
-				return 0, fmt.Errorf("duration overflow %q", raw)
-			}
-			total += part
-			continue
-		}
-		var part time.Duration
-		if !hasDot {
-			n, err := strconv.ParseInt(numStr, 10, 64)
-			if err != nil || n <= 0 || n > math.MaxInt64/int64(mult) {
-				return 0, fmt.Errorf("invalid or overflowing duration %q", raw)
-			}
-			part = time.Duration(n) * mult
-		} else {
-			val, err := strconv.ParseFloat(numStr, 64)
-			if err != nil || math.IsNaN(val) || math.IsInf(val, 0) || val <= 0 {
-				return 0, fmt.Errorf("invalid duration %q", raw)
-			}
-			ns := val * float64(mult)
-			if ns >= float64(math.MaxInt64) {
-				return 0, fmt.Errorf("duration overflow %q", raw)
-			}
-			part = time.Duration(ns)
-			if part <= 0 {
-				return 0, fmt.Errorf("duration too small %q", raw)
-			}
-		}
-		if total > math.MaxInt64-part {
-			return 0, fmt.Errorf("duration overflow %q", raw)
-		}
-		total += part
-	}
-	if total <= 0 {
-		return 0, errors.New("duration must be positive")
-	}
-	if total < time.Millisecond {
-		return 0, errors.New("duration must be at least 1ms")
-	}
-	return total, nil
 }
 
 // ValidateOrigin ensures the configured primary origin is HTTPS or loopback HTTP.

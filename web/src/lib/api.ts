@@ -69,23 +69,26 @@ export async function checkSession(): Promise<SessionStatus | null> {
   return normalizeSessionStatus((await res.json()) as Partial<SessionStatus>);
 }
 
-export async function exchangeToken(token: string): Promise<SessionStatus> {
-  const res = await fetch('/auth/exchange', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    credentials: 'same-origin',
-    cache: 'no-store',
-    body: JSON.stringify({ token }),
+type AccessStatus = { status: 'none' | 'pending' | 'approved' | 'claimed' | 'expired' | 'denied'; code?: string };
+
+async function authRequest(path: string, method: string) {
+  const res = await fetch(path, {
+    method, credentials: 'same-origin', cache: 'no-store',
+    headers: method === 'GET' ? {} : { 'Content-Type': 'application/json' },
   });
-  if (!res.ok) {
-    let msg = 'No se pudo autenticar la sesión';
-    try {
-      const body = await res.json();
-      if (body?.error) msg = body.error;
-    } catch {}
-    throw new Error(msg);
-  }
-  return normalizeSessionStatus((await res.json()) as Partial<SessionStatus>);
+  if (!res.ok) throw new Error((await res.json()).error || 'Error de autenticación');
+  return res;
+}
+
+export async function accessRequest(method: 'GET' | 'POST' | 'DELETE'): Promise<AccessStatus> {
+  const res = await authRequest('/auth/request', method);
+  return method === 'DELETE' ? { status: 'none' } : await res.json();
+}
+
+export async function claimAccess(): Promise<SessionStatus | null> {
+  const res = await authRequest('/auth/claim', 'POST');
+  if (res.status === 202) return null;
+  return normalizeSessionStatus(await res.json());
 }
 
 export async function logoutSession(csrf: string): Promise<void> {
