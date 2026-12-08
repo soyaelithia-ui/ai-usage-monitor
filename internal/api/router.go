@@ -61,7 +61,10 @@ func NewServer(cfg *config.Config, store *db.Store, broker *sse.Broker, ingestMg
 	r.Get("/health", s.handleHealth)
 
 	// Public authentication & entry endpoints
-	r.Post("/auth/exchange", s.handleAuthExchange)
+	r.Post("/auth/request", s.handleAuthRequest)
+	r.Get("/auth/request", s.handleAuthRequestStatus)
+	r.Delete("/auth/request", s.handleAuthRequestCancel)
+	r.Post("/auth/claim", s.handleAuthClaim)
 	r.Get("/auth/session", s.handleAuthSession)
 	r.Get("/access", s.handleAccessPage)
 

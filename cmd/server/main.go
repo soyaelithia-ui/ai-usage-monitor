@@ -1,8 +1,8 @@
 package main
 
 import (
+	"bufio"
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -40,7 +40,7 @@ func main() {
 		return
 	case "hooks":
 		os.Exit(runHooksAdminCommand(subArgs))
-	case "issue", "revoke":
+	case "revoke", "requests", "approve", "deny":
 		cfg, err := config.Load()
 		if err != nil {
 			log.Fatalf("config error: %v", err)
@@ -50,30 +50,14 @@ func main() {
 			log.Fatalf("database error: %v", err)
 		}
 		defer store.Close()
-
-		if subcmd == "issue" {
-			opts, err := parseIssueOptions(subArgs)
-			if err != nil {
-				log.Fatalf("issue flags error: %v", err)
-			}
-			tok, err := store.IssueWithOptions(opts)
-			if err != nil {
-				log.Fatalf("issue token failed: %v", err)
-			}
-			enc := json.NewEncoder(os.Stdout)
-			enc.SetIndent("", "  ")
-			_ = enc.Encode(tok)
-			return
+		if err := runAccessCommand(store, subcmd, subArgs); err != nil {
+			log.Fatalf("%s failed: %v", subcmd, err)
 		}
-		if err := store.Revoke(); err != nil {
-			log.Fatalf("revoke failed: %v", err)
-		}
-		fmt.Println("Todos los accesos revocados.")
 		return
 	case "":
 		// Server startup mode (optionally with --lan, --local/--no-token, --bind, --port).
 	default:
-		log.Fatalf("unknown command %q (expected issue | revoke | hook | hooks)", subcmd)
+		log.Fatalf("unknown command %q (expected revoke | requests | approve | deny | hook | hooks)", subcmd)
 	}
 
 	ov, err := parseServerOverrides(os.Args[1:])
@@ -120,6 +104,11 @@ func main() {
 
 	mgr.Start()
 	log.Printf("AI Usage Monitor ready on http://%s (auth=%s, lan=%v, db=%s)", addr, cfg.AuthMode, cfg.AllowLAN, cfg.DBPath)
+	if isTerminal(os.Stdin) {
+		go runTerminalApprovals(store)
+	} else {
+		log.Printf("aprobación de navegadores: ejecutá `ai-usage-monitor approve <código>` en esta máquina")
+	}
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -148,38 +137,95 @@ func main() {
 	srv.Close()
 }
 
-func parseIssueOptions(args []string) (db.IssueOptions, error) {
-	fs := flag.NewFlagSet("issue", flag.ContinueOnError)
-	permanentFlag := fs.Bool("permanent", false, "Issue a permanent reusable token with 365d default session TTL")
-	reusableFlag := fs.Bool("reusable", false, "Allow multiple exchanges until token expiry")
-	ttlFlag := fs.String("ttl", "", "Access/session duration (e.g. 24h, 30d, 365d)")
-	keepFlag := fs.Bool("keep", false, "Keep existing access tokens and active sessions")
-	if err := fs.Parse(args); err != nil {
-		return db.IssueOptions{}, err
-	}
-	if fs.NArg() > 0 {
-		return db.IssueOptions{}, fmt.Errorf("unexpected arguments: %v", fs.Args())
-	}
-	var ttl time.Duration
-	if strings.TrimSpace(*ttlFlag) != "" {
-		d, err := config.ParseDuration(*ttlFlag)
-		if err != nil {
-			return db.IssueOptions{}, fmt.Errorf("invalid --ttl: %w", err)
+func runAccessCommand(store *db.Store, subcmd string, args []string) error {
+	switch subcmd {
+	case "revoke":
+		if err := store.Revoke(); err != nil {
+			return err
 		}
-		ttl = d
+		fmt.Println("Todos los accesos revocados.")
+	case "requests":
+		reqs, err := store.PendingAccessRequests()
+		if err != nil {
+			return err
+		}
+		if len(reqs) == 0 {
+			fmt.Println("No hay solicitudes pendientes.")
+			return nil
+		}
+		for _, req := range reqs {
+			fmt.Printf("%s  %-15s  expira %s\n", req.Code, req.IP, req.ExpiresAt())
+		}
+	case "approve", "deny":
+		if len(args) != 1 {
+			return fmt.Errorf("uso: ai-usage-monitor %s <código>", subcmd)
+		}
+		req, err := store.DecideAccessRequest(args[0], subcmd == "approve")
+		if errors.Is(err, db.ErrAccessRequestNotFound) {
+			return errors.New("no hay una solicitud pendiente con ese código")
+		}
+		if err != nil {
+			return err
+		}
+		if subcmd == "approve" {
+			fmt.Printf("Acceso aprobado para %s (%s).\n", req.IP, req.Code)
+		} else {
+			fmt.Printf("Acceso denegado para %s (%s).\n", req.IP, req.Code)
+		}
 	}
-	return db.IssueOptions{
-		Permanent:    *permanentFlag,
-		Reusable:     *reusableFlag,
-		TTL:          ttl,
-		KeepExisting: *keepFlag,
-	}, nil
+	return nil
+}
+
+// isTerminal reports whether f is an interactive terminal, without extra dependencies.
+func isTerminal(f *os.File) bool {
+	info, err := f.Stat()
+	return err == nil && info.Mode()&os.ModeCharDevice != 0
+}
+
+// runTerminalApprovals prompts the operator on the server terminal for each new browser request.
+func runTerminalApprovals(store *db.Store) {
+	reader := bufio.NewReader(os.Stdin)
+	asked := map[string]bool{}
+	for {
+		reqs, err := store.PendingAccessRequests()
+		if err == nil {
+			pending := make(map[string]bool, len(reqs))
+			for _, req := range reqs {
+				pending[req.ID] = true
+				if asked[req.ID] {
+					continue
+				}
+				fmt.Printf("\n[acceso] Navegador %s solicita acceso (código %s). ¿Permitir? [s/n]: ", req.IP, req.Code)
+				line, _ := reader.ReadString('\n')
+				asked[req.ID] = true
+				answer := strings.ToLower(strings.TrimSpace(line))
+				approve := answer == "s" || answer == "si" || answer == "sí" || answer == "y" || answer == "yes"
+				deny := answer == "n" || answer == "no"
+				if !approve && !deny {
+					continue
+				}
+				if _, err := store.DecideAccessRequest(req.Code, approve); err != nil {
+					fmt.Printf("  (la solicitud %s ya no está pendiente)\n", req.Code)
+				} else if approve {
+					fmt.Printf("  acceso aprobado para %s\n", req.IP)
+				} else {
+					fmt.Printf("  acceso denegado para %s\n", req.IP)
+				}
+			}
+			for id := range asked {
+				if !pending[id] {
+					delete(asked, id)
+				}
+			}
+		}
+		time.Sleep(time.Second)
+	}
 }
 
 func parseServerOverrides(args []string) (config.Overrides, error) {
 	fs := flag.NewFlagSet("ai-usage-monitor", flag.ContinueOnError)
 	lanFlag := fs.Bool("lan", false, "Bind to 0.0.0.0 and allow local-network origins")
-	localFlag := fs.Bool("local", false, "Enable tokenless mode restricted to local-network clients")
+	localFlag := fs.Bool("local", false, "Skip browser approval for local-network clients")
 	noTokenFlag := fs.Bool("no-token", false, "Alias for --local")
 	bindFlag := fs.String("bind", "", "Bind IP address override")
 	portFlag := fs.Int("port", 0, "HTTP port override")
@@ -187,7 +233,7 @@ func parseServerOverrides(args []string) (config.Overrides, error) {
 		return config.Overrides{}, err
 	}
 	if fs.NArg() > 0 {
-		return config.Overrides{}, fmt.Errorf("unexpected argument %q (expected subcommand issue | revoke | hook | hooks)", fs.Arg(0))
+		return config.Overrides{}, fmt.Errorf("unexpected argument %q (expected subcommand revoke | requests | approve | deny | hook | hooks)", fs.Arg(0))
 	}
 
 	var ov config.Overrides
