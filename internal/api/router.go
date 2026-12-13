@@ -32,6 +32,7 @@ type Server struct {
 	RateLimiter  *security.RateLimiter
 	StaticFS     fs.FS
 	Handler      http.Handler
+	LANHandler   http.Handler
 	stopSweep    chan struct{}
 }
 
@@ -115,8 +116,30 @@ func NewServer(cfg *config.Config, store *db.Store, broker *sse.Broker, ingestMg
 	})
 
 	s.Handler = s.perimeterMiddleware(r)
+	s.LANHandler = s.perimeterMiddleware(loopbackOnlyHandler(r))
 	go s.runSessionSweep()
 	return s, nil
+}
+
+// isLocalIngestRequest reports whether the request targets bearer-protected
+// ingestion, agent registration or HTTP hook endpoints.
+func isLocalIngestRequest(r *http.Request) bool {
+	isLocalHook := strings.HasPrefix(r.URL.Path, "/api/hooks/") &&
+		!strings.Contains(strings.TrimPrefix(r.URL.Path, "/api/hooks/"), "/")
+	return r.Method == http.MethodPost &&
+		(r.URL.Path == "/api/ingest" || r.URL.Path == "/api/agents/register" || isLocalHook)
+}
+
+// loopbackOnlyHandler rejects ingestion routes on the LAN listener so they
+// remain reachable exclusively through the loopback-bound listener.
+func loopbackOnlyHandler(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isLocalIngestRequest(r) {
+			writeJSONError(w, http.StatusForbidden, "Solo disponible en loopback")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // Close stops background SSE sweep and closes active streams.
@@ -159,10 +182,7 @@ func (s *Server) perimeterMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
-		isLocalHook := strings.HasPrefix(r.URL.Path, "/api/hooks/") &&
-			!strings.Contains(strings.TrimPrefix(r.URL.Path, "/api/hooks/"), "/")
-		localIngest := r.Method == http.MethodPost &&
-			(r.URL.Path == "/api/ingest" || r.URL.Path == "/api/agents/register" || isLocalHook)
+		localIngest := isLocalIngestRequest(r)
 
 		if status := security.GuardRequest(r, localIngest); status != 0 {
 			writeJSONError(w, status, "Solicitud rechazada")

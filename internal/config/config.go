@@ -43,6 +43,9 @@ type QuotasConfig struct {
 type Config struct {
 	Port               int
 	BindAddr           string
+	LANListenAddr      string
+	TLSCertPath        string
+	TLSKeyPath         string
 	AuthMode           string
 	AllowLAN           bool
 	AccessToken        string
@@ -83,6 +86,9 @@ type fileConfig struct {
 	AllowedOrigins     []string      `json:"allowedOrigins"`
 	BackendPort        int           `json:"backendPort"`
 	BindAddr           string        `json:"bindAddr"`
+	LANListenAddr      string        `json:"lanListenAddr"`
+	TLSCert            string        `json:"tlsCert"`
+	TLSKey             string        `json:"tlsKey"`
 	AuthMode           string        `json:"authMode"`
 	AllowLAN           *bool         `json:"allowLan"`
 	AccessToken        string        `json:"accessToken"`
@@ -156,6 +162,15 @@ func LoadWithOverrides(ov Overrides) (*Config, error) {
 		if strings.TrimSpace(fc.BindAddr) != "" {
 			cfg.BindAddr = strings.TrimSpace(fc.BindAddr)
 		}
+		if strings.TrimSpace(fc.LANListenAddr) != "" {
+			cfg.LANListenAddr = strings.TrimSpace(fc.LANListenAddr)
+		}
+		if fc.TLSCert != "" {
+			cfg.TLSCertPath = resolveRel(fc.TLSCert)
+		}
+		if fc.TLSKey != "" {
+			cfg.TLSKeyPath = resolveRel(fc.TLSKey)
+		}
 		if strings.TrimSpace(fc.AuthMode) != "" {
 			cfg.AuthMode = fc.AuthMode
 		}
@@ -218,6 +233,15 @@ func LoadWithOverrides(ov Overrides) (*Config, error) {
 	}
 	if v := strings.TrimSpace(os.Getenv("BIND_ADDR")); v != "" {
 		cfg.BindAddr = v
+	}
+	if v := strings.TrimSpace(os.Getenv("LAN_LISTEN_ADDR")); v != "" {
+		cfg.LANListenAddr = v
+	}
+	if v := strings.TrimSpace(os.Getenv("TLS_CERT")); v != "" {
+		cfg.TLSCertPath = v
+	}
+	if v := strings.TrimSpace(os.Getenv("TLS_KEY")); v != "" {
+		cfg.TLSKeyPath = v
 	}
 	if v := strings.TrimSpace(os.Getenv("AUTH_MODE")); v != "" {
 		cfg.AuthMode = v
@@ -368,6 +392,12 @@ func LoadWithOverrides(ov Overrides) (*Config, error) {
 	}
 	bindAddr = bindAddr.Unmap()
 	cfg.BindAddr = bindAddr.String()
+
+	if cfg.LANListenAddr != "" {
+		if err := validateLANListener(cfg); err != nil {
+			return nil, err
+		}
+	}
 
 	if cfg.AuthMode == "local" || !bindAddr.IsLoopback() {
 		cfg.AllowLAN = true
@@ -542,6 +572,39 @@ func ValidateOriginWithOptions(raw string, allowLAN bool) (string, error) {
 		return "", errors.New("use an HTTPS origin, or HTTP on loopback for development")
 	}
 	return u.Scheme + "://" + u.Host, nil
+}
+
+// validateLANListener validates the optional LAN HTTPS listener and enables
+// LAN origin handling. Ingestion and hook routes stay loopback-only.
+func validateLANListener(cfg *Config) error {
+	host, portStr, err := net.SplitHostPort(cfg.LANListenAddr)
+	if err != nil {
+		return fmt.Errorf("invalid lan listen address %q: %w", cfg.LANListenAddr, err)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return fmt.Errorf("invalid lan listen port %q", portStr)
+	}
+	if host != "" {
+		addr, err := netip.ParseAddr(host)
+		if err != nil {
+			return fmt.Errorf("invalid lan listen host %q: expected an IP address", host)
+		}
+		if addr.Unmap().IsLoopback() {
+			return errors.New("lan listen address must not be loopback")
+		}
+		if addr.Unmap().IsUnspecified() && port == cfg.Port {
+			return errors.New("lan listen address conflicts with the primary bind port")
+		}
+	} else if port == cfg.Port {
+		return errors.New("lan listen address conflicts with the primary bind port")
+	}
+	cfg.LANListenAddr = net.JoinHostPort(host, strconv.Itoa(port))
+	if (cfg.TLSCertPath == "") != (cfg.TLSKeyPath == "") {
+		return errors.New("tlsCert and tlsKey must be configured together")
+	}
+	cfg.AllowLAN = true
+	return nil
 }
 
 func normalizeQuotasConfig(q QuotasConfig) QuotasConfig {
