@@ -109,7 +109,7 @@ var BuiltinAgents = []AgentCatalogEntry{
 	{
 		ID:            "antigravity",
 		Name:          "Antigravity",
-		Reader:        "contract",
+		Reader:        "sqlite",
 		Source:        "antigravity",
 		Tone:          "violet",
 		Symbol:        "A",

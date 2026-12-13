@@ -116,6 +116,7 @@ var (
 	compactDateSuffixRe   = regexp.MustCompile(`[-@]\d{8}$`)
 	shortDateSuffixRe     = regexp.MustCompile(`-\d{4}$`)
 	trailingAliasRe       = regexp.MustCompile(`(?:-latest|:latest|-preview|-exp|-beta)$`)
+	tieredVariantRe       = regexp.MustCompile(`-tiered-(?:high|medium|low)$`)
 	claudeDotVersionRe    = regexp.MustCompile(`^(claude-(?:opus|sonnet|haiku|fable)-)(\d+)\.(\d+)(.*)$`)
 )
 
@@ -277,6 +278,11 @@ func NormalizeModel(rawModel string) NormalizedModel {
 		if claudeNorm := normalizeClaudeDots(stripped); claudeNorm != stripped {
 			addCand(claudeNorm + freeSuffix)
 		}
+	}
+
+	// Secondary candidate: strip serving tier suffix (e.g. -tiered-high)
+	if stripped := tieredVariantRe.ReplaceAllString(work, ""); stripped != work {
+		addCand(stripped + freeSuffix)
 	}
 
 	// Secondary candidate: strip 4-digit YYMM/MMDD date suffix (e.g. -2604)
