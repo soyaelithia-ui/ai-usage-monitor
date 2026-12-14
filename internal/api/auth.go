@@ -29,7 +29,7 @@ func isLANEnabled(cfg *config.Config) bool {
 	if cfg == nil {
 		return false
 	}
-	if cfg.AllowLAN || cfg.AuthMode == "local" {
+	if cfg.AllowLAN || cfg.AuthMode == "local" || cfg.LANListenAddr != "" {
 		return true
 	}
 	if cfg.BindAddr != "" {

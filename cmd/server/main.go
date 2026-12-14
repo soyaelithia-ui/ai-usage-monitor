@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -121,13 +122,35 @@ func main() {
 	mgr.Start()
 	log.Printf("AI Usage Monitor ready on http://%s (auth=%s, lan=%v, db=%s)", addr, cfg.AuthMode, cfg.AllowLAN, cfg.DBPath)
 
-	errCh := make(chan error, 1)
+	errCh := make(chan error, 2)
 	go func() {
 		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
-		close(errCh)
 	}()
+
+	var lanServer *http.Server
+	if cfg.LANListenAddr != "" {
+		cert, err := security.EnsureTLSCert(cfg.TLSCertPath, cfg.TLSKeyPath)
+		if err != nil {
+			log.Fatalf("tls init error: %v", err)
+		}
+		lanServer = &http.Server{
+			Addr:              cfg.LANListenAddr,
+			Handler:           srv.LANHandler,
+			ReadHeaderTimeout: 10 * time.Second,
+			TLSConfig: &tls.Config{
+				Certificates: []tls.Certificate{cert},
+				MinVersion:   tls.VersionTLS12,
+			},
+		}
+		go func() {
+			if err := lanServer.ListenAndServeTLS("", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errCh <- err
+			}
+		}()
+		log.Printf("LAN HTTPS listener on https://%s", cfg.LANListenAddr)
+	}
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
@@ -144,6 +167,9 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = httpServer.Shutdown(ctx)
+	if lanServer != nil {
+		_ = lanServer.Shutdown(ctx)
+	}
 	mgr.Stop()
 	srv.Close()
 }
