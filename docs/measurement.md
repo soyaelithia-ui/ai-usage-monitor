@@ -9,7 +9,8 @@
 | Claude Code        | JSONL (`message.usage`).                                                 | Entrada = `input_tokens + cache_read + cache_creation`; salida = `output_tokens`.                                                  |
 | Gemini CLI         | JSONL (`usageMetadata` o `usage`).                                       | Soporta `promptTokenCount`, `candidatesTokenCount`, `cachedContentTokenCount`, `thoughtsTokenCount`.                               |
 | Cursor / Copilot / Hermes | JSONL pasivo o ingesta HTTP `usage-monitor.usage.v1`.             | Normalización unificada por ID canónico de agente; autorregistro automático sin reiniciar.                                         |
-| Antigravity / otros| Contrato HTTP local `usage-monitor.usage.v1` (`POST /api/ingest`).       | Requiere proveedor, modelo y semántica `input_includes_cache;output_includes_reasoning`.                                           |
+| Antigravity         | SQLite en solo lectura (`conversations/*.db`: `gen_metadata`, `steps`).  | Protobuf: entrada = sin caché + caché; salida y razonamiento desde `17.2`; timestamp UTC del paso final (`last_step_index`).       |
+| Otros               | Contrato HTTP local `usage-monitor.usage.v1` (`POST /api/ingest`).       | Requiere proveedor, modelo y semántica `input_includes_cache;output_includes_reasoning`.                                           |
 
 No se infiere el modelo a partir del contenido de la conversación. Las lecturas locales usan `O_RDONLY | O_NONBLOCK | O_NOFOLLOW`, rechazan enlaces simbólicos y FIFOs, limitan profundidad (`MAX_DEPTH = 5`) y observan cambios con `fsnotify` más un respaldo de 60 s.
 

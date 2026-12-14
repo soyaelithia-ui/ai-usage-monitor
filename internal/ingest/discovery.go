@@ -185,7 +185,7 @@ func DiscoverLocalTechnologies(cfg *config.Config) []DiscoveredTech {
 		{
 			ID:         "antigravity",
 			Name:       "Antigravity",
-			Reader:     "contract",
+			Reader:     "sqlite",
 			Tone:       "violet",
 			Symbol:     "A",
 			Detected:   antigravityPath != "" || hasBinary("agy", "antigravity"),
@@ -242,9 +242,10 @@ type Manager struct {
 	counter  *tokenizer.Counter
 	onChange func()
 
-	mu         sync.Mutex
-	collectors map[string]*Collector
-	sqliteRdrs map[string]*SQLiteReader
+	mu          sync.Mutex
+	collectors  map[string]*Collector
+	sqliteRdrs  map[string]*SQLiteReader
+	antigravity *AntigravityReader
 }
 
 // NewManager initializes passive readers from config and local discovery with shared hidden tokenizers.
@@ -305,6 +306,12 @@ func NewManager(store *db.Store, cfg *config.Config, onChange func()) *Manager {
 	}
 	m.sqliteRdrs["opencode"] = NewSQLiteReaderWithCounter(store, ocPath, OpenCodeSpec(), counter, onChange)
 
+	agyRoot := cfg.AntigravityRoot
+	if agyRoot == "" {
+		agyRoot = discMap["antigravity"].path
+	}
+	m.antigravity = NewAntigravityReader(store, agyRoot, onChange)
+
 	return m
 }
 
@@ -327,6 +334,9 @@ func (m *Manager) Start() {
 	for _, r := range rdrs {
 		r.Start()
 	}
+	if m.antigravity != nil {
+		m.antigravity.Start()
+	}
 }
 
 // Stop stops all readers cleanly.
@@ -338,6 +348,9 @@ func (m *Manager) Stop() {
 	}
 	for _, r := range m.sqliteRdrs {
 		r.Stop()
+	}
+	if m.antigravity != nil {
+		m.antigravity.Stop()
 	}
 }
 
@@ -360,6 +373,9 @@ func (m *Manager) Scan() {
 	for _, r := range rdrs {
 		r.Scan()
 	}
+	if m.antigravity != nil {
+		m.antigravity.Scan()
+	}
 }
 
 // StatusMap returns the current reader statuses keyed by agent ID.
@@ -373,10 +389,8 @@ func (m *Manager) StatusMap() map[string]any {
 	for id, r := range m.sqliteRdrs {
 		out[id] = r.Status()
 	}
-	// Built-in contract agent status
-	out["antigravity"] = CollectorStatus{
-		State:    "running",
-		LastScan: m.store.NowFn().UTC().Format("2006-01-02T15:04:05.000Z"),
+	if m.antigravity != nil {
+		out["antigravity"] = m.antigravity.Status()
 	}
 	for _, da := range m.safeDynamicAgents() {
 		if _, exists := out[da.ID]; !exists {
