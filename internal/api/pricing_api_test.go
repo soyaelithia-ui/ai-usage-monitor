@@ -1,7 +1,6 @@
 package api
 
 import (
-	"bytes"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -272,29 +271,7 @@ func TestPricingRouteRequiresSessionAndExposesObservedModels(t *testing.T) {
 		t.Fatalf("anonymous status = %d, want 401", anon.StatusCode)
 	}
 
-	issued, err := store.Issue()
-	if err != nil {
-		t.Fatalf("store.Issue: %v", err)
-	}
-	exBody, _ := json.Marshal(map[string]string{"token": issued.Token})
-	exReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/auth/exchange", bytes.NewReader(exBody))
-	exReq.Header.Set("User-Agent", "Mozilla/5.0")
-	exReq.Header.Set("Origin", "http://127.0.0.1:8080")
-	exReq.Header.Set("Content-Type", "application/json")
-	exResp, err := http.DefaultClient.Do(exReq)
-	if err != nil {
-		t.Fatalf("auth exchange: %v", err)
-	}
-	var cookie *http.Cookie
-	for _, c := range exResp.Cookies() {
-		if c.Name == SessionCookieName {
-			cookie = c
-		}
-	}
-	exResp.Body.Close()
-	if cookie == nil {
-		t.Fatal("auth exchange did not set a session cookie")
-	}
+	cookie := approveBrowserSession(t, store, ts.URL)
 
 	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/pricing", nil)
 	req.Header.Set("User-Agent", "Mozilla/5.0")

@@ -1,34 +1,56 @@
 package db
 
 import (
+	"crypto/rand"
 	"database/sql"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/soyaelithia-ui/ai-usage-monitor/internal/security"
 )
 
 const (
-	SessionTTL           = 8 * time.Hour
-	PermanentSessionTTL  = 365 * 24 * time.Hour
-	ExchangeMaxAttempts  = 20
-	ExchangeAttemptWinMs = 60_000
+	// RequestTTL bounds how long a browser access request may wait for a terminal decision.
+	RequestTTL = 10 * time.Minute
+	// MaxPendingRequests caps the pending queue so a remote client cannot flood the terminal.
+	MaxPendingRequests  = 20
+	MaxPendingPerClient = 3
+	// RequestMaxAttempts and RequestAttemptWinMs rate-limit request creation per client IP.
+	RequestMaxAttempts  = 20
+	RequestAttemptWinMs = 60_000
+
+	requestCodeAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+	requestCodeLen      = 8
+
+	// AccessRequestStatus values.
+	StatusPending  = "pending"
+	StatusApproved = "approved"
+	StatusDenied   = "denied"
+	StatusClaimed  = "claimed"
+	StatusExpired  = "expired"
 )
 
-// IssuedToken represents a newly minted access token.
-type IssuedToken struct {
-	Token     string `json:"token"`
-	ExpiresAt string `json:"expiresAt"`
-	Permanent bool   `json:"permanent,omitempty"`
-	Reusable  bool   `json:"reusable,omitempty"`
+var (
+	ErrAccessRequestNotFound = errors.New("access request not found or no longer pending")
+	ErrRequestAttemptLimit   = errors.New("too many request attempts")
+	ErrAccessRequestLimit    = errors.New("too many pending access requests")
+)
+
+// AccessRequest is one browser access request awaiting a terminal decision.
+type AccessRequest struct {
+	ID        string
+	Code      string
+	IP        string
+	UserAgent string
+	CreatedMs int64
+	ExpiresMs int64
+	Status    string
 }
 
-// IssueOptions configures optional attributes for minted access tokens.
-type IssueOptions struct {
-	Permanent    bool
-	Reusable     bool
-	TTL          time.Duration
-	KeepExisting bool
+// ExpiresAt formats the request expiry as an ISO-8601 UTC timestamp.
+func (r AccessRequest) ExpiresAt() string {
+	return time.UnixMilli(r.ExpiresMs).UTC().Format("2006-01-02T15:04:05.000Z")
 }
 
 // SessionInfo represents an active authenticated session.
@@ -38,246 +60,266 @@ type SessionInfo struct {
 	CSRF        string
 	ExpiresMs   int64
 	ExpiresAt   string
-	Permanent   bool
 }
 
-// Issue revokes all previous accesses/sessions and issues a fresh 8h one-time token.
-func (s *Store) Issue() (*IssuedToken, error) {
-	return s.IssueWithOptions(IssueOptions{})
-}
-
-// IssueWithOptions mints an access token with configurable permanence, reusability, TTL, and session preservation.
-func (s *Store) IssueWithOptions(opts IssueOptions) (*IssuedToken, error) {
-	if opts.TTL < 0 || (opts.TTL > 0 && opts.TTL < time.Millisecond) {
-		return nil, errors.New("token ttl must be at least 1ms")
-	}
-	token, err := security.GenerateSecret()
+// syncAccessRequestKey invalidates requests when the store opens with a different
+// machine key. On upgrade, requests without a recorded key are discarded too.
+func syncAccessRequestKey(sqlDB *sql.DB, sealer *security.Sealer) error {
+	tx, err := sqlDB.Begin()
 	if err != nil {
-		return nil, err
-	}
-
-	now := s.NowFn()
-	var (
-		expiresMs    int64
-		expiresAt    string
-		reusableInt  int
-		permanentInt int
-		sessionTTLMs int64
-	)
-
-	if opts.Permanent {
-		reusableInt = 1
-		permanentInt = 1
-		expiresMs = 0
-		expiresAt = "never"
-		ttl := opts.TTL
-		if ttl <= 0 {
-			ttl = PermanentSessionTTL
-		}
-		sessionTTLMs = ttl.Milliseconds()
-	} else {
-		if opts.Reusable {
-			reusableInt = 1
-		}
-		ttl := opts.TTL
-		if ttl <= 0 {
-			ttl = SessionTTL
-		} else {
-			sessionTTLMs = ttl.Milliseconds()
-		}
-		expiresMs = now.Add(ttl).UnixMilli()
-		expiresAt = time.UnixMilli(expiresMs).UTC().Format("2006-01-02T15:04:05.000Z")
-	}
-
-	tx, err := s.SQL.Begin()
-	if err != nil {
-		return nil, err
+		return err
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if !opts.KeepExisting {
-		if _, err := tx.Exec(`DELETE FROM accesses`); err != nil {
-			return nil, err
+	result, err := tx.Exec(`
+		INSERT INTO meta(key, value) VALUES ('access_request_key', ?)
+		ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE meta.value<>excluded.value`,
+		sealer.Seal("ai-usage-monitor:access-request-key:v1"),
+	)
+	if err != nil {
+		return err
+	}
+	changed, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if changed != 0 {
+		if _, err := tx.Exec(`DELETE FROM access_requests`); err != nil {
+			return err
 		}
-		if _, err := tx.Exec(`DELETE FROM sessions`); err != nil {
-			return nil, err
-		}
 	}
-	if _, err := tx.Exec(
-		`INSERT INTO accesses(hash, expires, used, reusable, permanent, session_ttl_ms) VALUES (?, ?, 0, ?, ?, ?)`,
-		s.Sealer.Seal(token), expiresMs, reusableInt, permanentInt, sessionTTLMs,
-	); err != nil {
-		return nil, err
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	return &IssuedToken{
-		Token:     token,
-		ExpiresAt: expiresAt,
-		Permanent: permanentInt != 0,
-		Reusable:  reusableInt != 0,
-	}, nil
+	return tx.Commit()
 }
 
-// Revoke deletes all access tokens and active sessions.
+// Revoke deletes every session and pending access request.
 func (s *Store) Revoke() error {
 	tx, err := s.SQL.Begin()
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.Exec(`DELETE FROM accesses`); err != nil {
+	if _, err := tx.Exec(`DELETE FROM sessions`); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`DELETE FROM sessions`); err != nil {
+	if _, err := tx.Exec(`DELETE FROM access_requests`); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-// CheckAndRecordExchangeAttempt enforces a 20-attempts-per-minute rate limit for /auth/exchange.
-// Returns true if allowed, false if rate-limited.
-func (s *Store) CheckAndRecordExchangeAttempt() (bool, error) {
-	nowMs := s.NowFn().UnixMilli()
-	tx, err := s.SQL.Begin()
-	if err != nil {
-		return false, err
-	}
-	defer func() { _ = tx.Rollback() }()
-
+func recordRequestAttempt(tx *sql.Tx, ip string, nowMs int64) (bool, error) {
+	key := "request:" + ip
 	var count int
 	var until int64
-	err = tx.QueryRow(`SELECT count, until FROM attempts WHERE key='exchange'`).Scan(&count, &until)
+	err := tx.QueryRow(`SELECT count, until FROM attempts WHERE key=?`, key).Scan(&count, &until)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return false, err
 	}
-	if err == nil && until > nowMs && count >= ExchangeMaxAttempts {
+	if err == nil && until > nowMs && count >= RequestMaxAttempts {
 		return false, nil
 	}
 
 	nextCount := 1
-	nextUntil := nowMs + ExchangeAttemptWinMs
+	nextUntil := nowMs + RequestAttemptWinMs
 	if err == nil && until > nowMs {
 		nextCount = count + 1
 		nextUntil = until
 	}
 	if _, err := tx.Exec(
-		`INSERT INTO attempts(key, count, until) VALUES ('exchange', ?, ?)
+		`INSERT INTO attempts(key, count, until) VALUES (?, ?, ?)
 		 ON CONFLICT(key) DO UPDATE SET count=excluded.count, until=excluded.until`,
-		nextCount, nextUntil,
+		key, nextCount, nextUntil,
 	); err != nil {
-		return false, err
-	}
-	if err := tx.Commit(); err != nil {
 		return false, err
 	}
 	return true, nil
 }
 
-// Exchange consumes a one-time token (or validates a reusable token) and creates a bound session + CSRF token.
-// Returns (nil, nil) if the token is invalid, expired, or already used.
-func (s *Store) Exchange(token string) (*SessionInfo, error) {
-	return s.ExchangeWithDefaultTTL(token, 0)
-}
-
-// ExchangeWithDefaultTTL exchanges an access token using session_ttl_ms if set, otherwise defaultTTL (or SessionTTL).
-func (s *Store) ExchangeWithDefaultTTL(token string, defaultTTL time.Duration) (*SessionInfo, error) {
-	if !security.SecretRegexp.MatchString(token) {
-		return nil, nil
-	}
-	nowMs := s.NowFn().UnixMilli()
-	sealedToken := s.Sealer.Seal(token)
-	legacyToken := security.LegacyHash(token)
-
+// CreateAccessRequest queues one browser access request for terminal approval.
+func (s *Store) CreateAccessRequest(ip, userAgent string) (*AccessRequest, error) {
 	tx, err := s.SQL.Begin()
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = tx.Rollback() }()
-
-	var (
-		accessExpiresMs int64
-		permanentInt    int
-		sessionTTLMs    int64
-	)
-
-	// Single-use tokens must be consumed atomically.
-	err = tx.QueryRow(
-		`UPDATE accesses SET used=1 WHERE hash=? AND reusable=0 AND used=0 AND (expires=0 OR expires>?)
-		 RETURNING expires, permanent, session_ttl_ms`,
-		sealedToken, nowMs,
-	).Scan(&accessExpiresMs, &permanentInt, &sessionTTLMs)
-	if errors.Is(err, sql.ErrNoRows) {
-		// Migrate legacy plain-SHA256 single-use access row once if present.
-		err = tx.QueryRow(
-			`UPDATE accesses SET used=1, hash=? WHERE hash=? AND reusable=0 AND used=0 AND (expires=0 OR expires>?)
-			 RETURNING expires, permanent, session_ttl_ms`,
-			sealedToken, legacyToken, nowMs,
-		).Scan(&accessExpiresMs, &permanentInt, &sessionTTLMs)
+	defer tx.Rollback()
+	nowMs := s.NowFn().UnixMilli()
+	var pending, clientPending int
+	if err := tx.QueryRow(
+		`SELECT COUNT(*), COUNT(CASE WHEN ip=? THEN 1 END) FROM access_requests WHERE status=? AND expires>?`,
+		ip, StatusPending, nowMs,
+	).Scan(&pending, &clientPending); err != nil {
+		return nil, err
 	}
-	if errors.Is(err, sql.ErrNoRows) {
-		// Reusable/permanent tokens are validated without setting used=1.
+	if pending >= MaxPendingRequests || clientPending >= MaxPendingPerClient {
+		return nil, ErrAccessRequestLimit
+	}
+
+	allowed, err := recordRequestAttempt(tx, ip, nowMs)
+	if err != nil {
+		return nil, err
+	}
+	if !allowed {
+		return nil, ErrRequestAttemptLimit
+	}
+	id, err := security.GenerateSecret()
+	if err != nil {
+		return nil, err
+	}
+	code, err := uniqueRequestCode(tx, nowMs)
+	if err != nil {
+		return nil, err
+	}
+	expiresMs := nowMs + RequestTTL.Milliseconds()
+	if _, err := tx.Exec(
+		`INSERT INTO access_requests(id, code, ip, user_agent, created, expires, status)
+		 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		id, code, ip, sanitizeUserAgent(userAgent), nowMs, expiresMs, StatusPending,
+	); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return &AccessRequest{
+		ID: id, Code: code, IP: ip, UserAgent: sanitizeUserAgent(userAgent),
+		CreatedMs: nowMs, ExpiresMs: expiresMs, Status: StatusPending,
+	}, nil
+}
+
+func uniqueRequestCode(tx *sql.Tx, nowMs int64) (string, error) {
+	for attempt := 0; attempt < 8; attempt++ {
+		code, err := generateRequestCode()
+		if err != nil {
+			return "", err
+		}
+		var dummy int
 		err = tx.QueryRow(
-			`SELECT expires, permanent, session_ttl_ms FROM accesses
-			 WHERE hash=? AND reusable=1 AND used=0 AND (expires=0 OR expires>?)`,
-			sealedToken, nowMs,
-		).Scan(&accessExpiresMs, &permanentInt, &sessionTTLMs)
+			`SELECT 1 FROM access_requests WHERE code=? AND status IN (?, ?) AND expires>?`,
+			code, StatusPending, StatusApproved, nowMs,
+		).Scan(&dummy)
 		if errors.Is(err, sql.ErrNoRows) {
-			err = tx.QueryRow(
-				`UPDATE accesses SET hash=? WHERE hash=? AND reusable=1 AND used=0 AND (expires=0 OR expires>?)
-				 RETURNING expires, permanent, session_ttl_ms`,
-				sealedToken, legacyToken, nowMs,
-			).Scan(&accessExpiresMs, &permanentInt, &sessionTTLMs)
+			return code, nil
+		}
+		if err != nil {
+			return "", err
 		}
 	}
+	return "", errors.New("could not allocate a unique access request code")
+}
+
+func generateRequestCode() (string, error) {
+	buf := make([]byte, requestCodeLen)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	out := make([]byte, requestCodeLen)
+	for i, b := range buf {
+		out[i] = requestCodeAlphabet[int(b)%len(requestCodeAlphabet)]
+	}
+	return string(out), nil
+}
+
+// NormalizeRequestCode uppercases a user-typed code and drops separators.
+func NormalizeRequestCode(raw string) string {
+	code := strings.ToUpper(strings.TrimSpace(raw))
+	code = strings.ReplaceAll(code, "-", "")
+	code = strings.ReplaceAll(code, " ", "")
+	return code
+}
+
+// GetAccessRequest returns the request by id with its effective status, or nil when unknown.
+func (s *Store) GetAccessRequest(id string) (*AccessRequest, error) {
+	if id == "" {
+		return nil, nil
+	}
+	nowMs := s.NowFn().UnixMilli()
+	req, err := scanAccessRequest(s.SQL.QueryRow(
+		`SELECT id, code, ip, user_agent, created, expires, status FROM access_requests WHERE id=?`, id,
+	))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
+	req.Status = effectiveRequestStatus(req.Status, req.ExpiresMs, nowMs)
+	return req, nil
+}
 
-	var sessExpiresMs int64
-	switch {
-	case sessionTTLMs > 0:
-		sessExpiresMs = nowMs + sessionTTLMs
-	case defaultTTL > 0:
-		sessExpiresMs = nowMs + defaultTTL.Milliseconds()
-	case permanentInt != 0:
-		sessExpiresMs = nowMs + PermanentSessionTTL.Milliseconds()
-	case accessExpiresMs > 0:
-		sessExpiresMs = accessExpiresMs
-	default:
-		sessExpiresMs = nowMs + SessionTTL.Milliseconds()
-	}
-
-	sess, err := s.insertSessionTx(tx, sessExpiresMs, permanentInt != 0)
+// PendingAccessRequests lists unexpired requests still waiting for a terminal decision.
+func (s *Store) PendingAccessRequests() ([]AccessRequest, error) {
+	nowMs := s.NowFn().UnixMilli()
+	rows, err := s.SQL.Query(
+		`SELECT id, code, ip, user_agent, created, expires, status FROM access_requests
+		 WHERE status=? AND expires>? ORDER BY created ASC, code ASC`,
+		StatusPending, nowMs,
+	)
 	if err != nil {
 		return nil, err
 	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
+	defer rows.Close()
+	var out []AccessRequest
+	for rows.Next() {
+		req, err := scanAccessRequest(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *req)
 	}
-	return sess, nil
+	return out, rows.Err()
 }
 
-// CreateSession creates a new authenticated session with the given TTL (defaulting to SessionTTL if 0).
-func (s *Store) CreateSession(ttl time.Duration) (*SessionInfo, error) {
-	if ttl < 0 || (ttl > 0 && ttl < time.Millisecond) {
-		return nil, errors.New("session ttl must be at least 1ms")
-	}
-	if ttl == 0 {
-		ttl = SessionTTL
+// DecideAccessRequest approves or denies the pending request matching code.
+// It is the terminal authority: it never creates a session by itself.
+func (s *Store) DecideAccessRequest(code string, approve bool) (*AccessRequest, error) {
+	code = NormalizeRequestCode(code)
+	if code == "" {
+		return nil, ErrAccessRequestNotFound
 	}
 	nowMs := s.NowFn().UnixMilli()
+	next := StatusDenied
+	if approve {
+		next = StatusApproved
+	}
+	req, err := scanAccessRequest(s.SQL.QueryRow(
+		`UPDATE access_requests SET status=? WHERE code=? AND status=? AND expires>?
+		 RETURNING id, code, ip, user_agent, created, expires, status`,
+		next, code, StatusPending, nowMs,
+	))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrAccessRequestNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return req, nil
+}
+
+// ClaimAccessRequest consumes an approved request for its bound browser and creates the session.
+// Returns (nil, nil) when the request is not claimable (pending, denied, expired or already claimed).
+func (s *Store) ClaimAccessRequest(id string) (*SessionInfo, error) {
+	if id == "" {
+		return nil, nil
+	}
 	tx, err := s.SQL.Begin()
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	sess, err := s.insertSessionTx(tx, nowMs+ttl.Milliseconds(), false)
+	nowMs := s.NowFn().UnixMilli()
+	var dummy int
+	err = tx.QueryRow(
+		`UPDATE access_requests SET status=? WHERE id=? AND status=? AND expires>? RETURNING 1`,
+		StatusClaimed, id, StatusApproved, nowMs,
+	).Scan(&dummy)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	sess, err := s.insertSessionTx(tx, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -287,7 +329,79 @@ func (s *Store) CreateSession(ttl time.Duration) (*SessionInfo, error) {
 	return sess, nil
 }
 
-func (s *Store) insertSessionTx(tx *sql.Tx, expiresMs int64, permanent bool) (*SessionInfo, error) {
+// CancelAccessRequest withdraws an unclaimed request, including one just approved.
+func (s *Store) CancelAccessRequest(id string) error {
+	res, err := s.SQL.Exec(`DELETE FROM access_requests WHERE id=? AND status IN (?,?,?)`, id, StatusPending, StatusDenied, StatusApproved)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err == nil && n == 0 {
+		return ErrAccessRequestNotFound
+	}
+	return err
+}
+
+// SweepAccessRequests deletes requests that can no longer be claimed.
+func (s *Store) SweepAccessRequests() error {
+	nowMs := s.NowFn().UnixMilli()
+	_, err := s.SQL.Exec(
+		`DELETE FROM access_requests WHERE expires<=?`, nowMs-RequestTTL.Milliseconds(),
+	)
+	return err
+}
+
+func effectiveRequestStatus(status string, expiresMs, nowMs int64) string {
+	if (status == StatusPending || status == StatusApproved) && expiresMs <= nowMs {
+		return StatusExpired
+	}
+	return status
+}
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanAccessRequest(row rowScanner) (*AccessRequest, error) {
+	var req AccessRequest
+	if err := row.Scan(&req.ID, &req.Code, &req.IP, &req.UserAgent, &req.CreatedMs, &req.ExpiresMs, &req.Status); err != nil {
+		return nil, err
+	}
+	return &req, nil
+}
+
+func sanitizeUserAgent(raw string) string {
+	clean := strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, raw)
+	clean = strings.TrimSpace(clean)
+	if len(clean) > 256 {
+		clean = clean[:256]
+	}
+	return clean
+}
+
+// CreateSession creates a new authenticated session with no expiry (valid until revoke or logout).
+func (s *Store) CreateSession() (*SessionInfo, error) {
+	tx, err := s.SQL.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	sess, err := s.insertSessionTx(tx, 0)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return sess, nil
+}
+
+func (s *Store) insertSessionTx(tx *sql.Tx, expiresMs int64) (*SessionInfo, error) {
 	rawSession, err := security.GenerateSecret()
 	if err != nil {
 		return nil, err
@@ -305,13 +419,20 @@ func (s *Store) insertSessionTx(tx *sql.Tx, expiresMs int64, permanent bool) (*S
 		RawSession:  rawSession,
 		CSRF:        csrf,
 		ExpiresMs:   expiresMs,
-		ExpiresAt:   time.UnixMilli(expiresMs).UTC().Format("2006-01-02T15:04:05.000Z"),
-		Permanent:   permanent,
+		ExpiresAt:   formatSessionExpiry(expiresMs),
 	}, nil
 }
 
+// formatSessionExpiry renders 0 (never) as "never".
+func formatSessionExpiry(expiresMs int64) string {
+	if expiresMs <= 0 {
+		return "never"
+	}
+	return time.UnixMilli(expiresMs).UTC().Format("2006-01-02T15:04:05.000Z")
+}
+
 // LookupSession validates a raw session cookie token and returns its SessionInfo if active.
-// Transparently migrates legacy plain SHA-256 session rows to HMAC-sealed form.
+// A stored expiry of 0 means the session never expires.
 func (s *Store) LookupSession(rawSession string) (*SessionInfo, error) {
 	if !security.SecretRegexp.MatchString(rawSession) {
 		return nil, nil
@@ -322,7 +443,7 @@ func (s *Store) LookupSession(rawSession string) (*SessionInfo, error) {
 	var expiresMs int64
 	var csrf string
 	err := s.SQL.QueryRow(
-		`SELECT expires, csrf FROM sessions WHERE hash=? AND expires>?`,
+		`SELECT expires, csrf FROM sessions WHERE hash=? AND (expires=0 OR expires>?)`,
 		sealed, nowMs,
 	).Scan(&expiresMs, &csrf)
 	if err == nil {
@@ -331,7 +452,7 @@ func (s *Store) LookupSession(rawSession string) (*SessionInfo, error) {
 			RawSession:  rawSession,
 			CSRF:        s.Sealer.Seal(rawSession),
 			ExpiresMs:   expiresMs,
-			ExpiresAt:   time.UnixMilli(expiresMs).UTC().Format("2006-01-02T15:04:05.000Z"),
+			ExpiresAt:   formatSessionExpiry(expiresMs),
 		}, nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
@@ -340,7 +461,7 @@ func (s *Store) LookupSession(rawSession string) (*SessionInfo, error) {
 
 	legacy := security.LegacyHash(rawSession)
 	err = s.SQL.QueryRow(
-		`SELECT expires, csrf FROM sessions WHERE hash=? AND expires>?`,
+		`SELECT expires, csrf FROM sessions WHERE hash=? AND (expires=0 OR expires>?)`,
 		legacy, nowMs,
 	).Scan(&expiresMs, &csrf)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -362,7 +483,7 @@ func (s *Store) LookupSession(rawSession string) (*SessionInfo, error) {
 		RawSession:  rawSession,
 		CSRF:        sealed,
 		ExpiresMs:   expiresMs,
-		ExpiresAt:   time.UnixMilli(expiresMs).UTC().Format("2006-01-02T15:04:05.000Z"),
+		ExpiresAt:   formatSessionExpiry(expiresMs),
 	}, nil
 }
 
@@ -373,7 +494,9 @@ func (s *Store) IsSessionHashActive(sessionHash string) bool {
 	}
 	nowMs := s.NowFn().UnixMilli()
 	var dummy int
-	err := s.SQL.QueryRow(`SELECT 1 FROM sessions WHERE hash=? AND expires>?`, sessionHash, nowMs).Scan(&dummy)
+	err := s.SQL.QueryRow(
+		`SELECT 1 FROM sessions WHERE hash=? AND (expires=0 OR expires>?)`, sessionHash, nowMs,
+	).Scan(&dummy)
 	return err == nil
 }
 

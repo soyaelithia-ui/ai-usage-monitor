@@ -33,7 +33,7 @@ Cubre:
 - Tarifas decimales y normalización (`internal/pricing`): aritmética exacta con enteros >2⁵³, reglas *fail-closed* (incluyendo `12h` y modalidad), deprecación de modelos retirados, normalización de prefijos/agregadores/fechas/Bedrock/Claude y resolución en caché local (`models.dev`, LiteLLM, OpenRouter).
 - Tokenizadores ocultos en Go puro (`internal/tokenizer`): selección automática en las 10 familias, fail-closed para modelos desconocidos, límite 2 MiB y carga de tablas BPE/HF/SentencePiece.
 - Ingesta pasiva y autodetección (`internal/ingest`): reescrituras del mismo tamaño, offset de líneas en blanco, seguridad contra symlinks/FIFOs, `fsnotify`, lectura pasiva SQLite sin crear `-shm`, respaldo silencioso en `text_measurements` y autodetección de las 8 tecnologías locales.
-- API, autenticación y SSE (`internal/api`): canje atómico de token, CSRF, revocación inmediata de SSE, exposición estricta de modelos observados en `/api/pricing`, ausencia de estado de tokenizador en `/api/sources` y `/api/reconciliation`, auto-registro de agentes/tarifas y filtro unificado por agente.
+- API, autenticación y SSE (`internal/api`): solicitud de acceso por navegador, caducidad del pedido pendiente, aprobación/denegación, reclamo atómico de un solo uso, CSRF, modo `local`, revocación inmediata de SSE, exposición estricta de modelos observados en `/api/pricing`, ausencia de estado de tokenizador en `/api/sources` y `/api/reconciliation`, auto-registro de agentes/tarifas y filtro unificado por agente.
 - Activos embebidos (`web`): verificación de `go:embed` e invariantes CSS.
 
 ## 4. Compilación del binario único y auditoría E2E en navegador real
@@ -45,7 +45,7 @@ npm run test:e2e
 ```
 
 La suite [web/e2e/browser.e2e.mjs](../web/e2e/browser.e2e.mjs) lanza el binario compilado en un puerto efímero y audita en Chromium real (escritorio `1440×900` y móvil `390×844`):
-- Flujo de autenticación `/access`, SSE en directo sin recarga, cierre de sesión y revocación en vivo desde CLI (`revoke`).
+- Flujo de autenticación `/access`: solicitud pendiente, aprobación por CLI (`approve`), denegación, reclamo de la sesión y reintento; SSE en directo sin recarga, cierre de sesión, revocación en vivo desde CLI (`revoke`) y fase de modo `local` sin aprobación.
 - Contraste WCAG AA en las 8 combinaciones (4 temas × oscuro/claro) y persistencia anti-FOUC.
 - Cero estilos inline (`[style]`), cero violaciones CSP, `tabular-nums`, `font-kerning: none`, foco visible por teclado y `prefers-reduced-motion: reduce`.
 - Peticiones restringidas exclusivamente a la vista activa en cambios de filtro, paginación y eventos SSE.

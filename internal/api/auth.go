@@ -2,6 +2,8 @@ package api
 
 import (
 	"context"
+	"errors"
+	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -18,6 +20,15 @@ type contextKey string
 const (
 	sessionContextKey   contextKey = "session"
 	LocalLANSessionHash            = "__local_lan_session__"
+
+	// RequestCookieName binds a pending browser access request to the browser that created it.
+	RequestCookieName = "usage-monitor-request"
+	// RequestCookiePath limits the request cookie to the auth endpoints.
+	RequestCookiePath = "/auth"
+
+	// sessionCookieMaxAge keeps an approved browser signed in for a year; the stored
+	// session itself has no expiry and lives until revoke or logout.
+	sessionCookieMaxAge = 365 * 24 * 60 * 60
 )
 
 func SessionFromContext(ctx context.Context) *db.SessionInfo {
@@ -48,7 +59,7 @@ func (s *Server) effectiveAuthMode() string {
 	if s.isLocalAuthMode() {
 		return "local"
 	}
-	return "token"
+	return "approval"
 }
 
 func (s *Server) isRequestHTTPS(r *http.Request) bool {
@@ -105,13 +116,13 @@ func (s *Server) authenticate(r *http.Request) (*db.SessionInfo, bool) {
 	return sess, true
 }
 
-func (s *Server) setSessionCookie(w http.ResponseWriter, r *http.Request, rawSession string, expiresMs int64) {
+func (s *Server) setSessionCookie(w http.ResponseWriter, r *http.Request, rawSession string) {
 	name, secure := s.sessionCookieSpec(r)
 	http.SetCookie(w, &http.Cookie{
 		Name:     name,
 		Value:    rawSession,
 		Path:     "/",
-		Expires:  time.UnixMilli(expiresMs).UTC(),
+		MaxAge:   sessionCookieMaxAge,
 		HttpOnly: true,
 		Secure:   secure,
 		SameSite: http.SameSiteStrictMode,
@@ -130,6 +141,52 @@ func (s *Server) clearSessionCookie(w http.ResponseWriter, r *http.Request) {
 		Secure:   secure,
 		SameSite: http.SameSiteStrictMode,
 	})
+}
+
+func (s *Server) setRequestCookie(w http.ResponseWriter, r *http.Request, id string) {
+	_, secure := s.sessionCookieSpec(r)
+	http.SetCookie(w, &http.Cookie{
+		Name:     RequestCookieName,
+		Value:    id,
+		Path:     RequestCookiePath,
+		HttpOnly: true,
+		Secure:   secure,
+		SameSite: http.SameSiteStrictMode,
+	})
+}
+
+func (s *Server) clearRequestCookie(w http.ResponseWriter, r *http.Request) {
+	_, secure := s.sessionCookieSpec(r)
+	http.SetCookie(w, &http.Cookie{
+		Name:     RequestCookieName,
+		Value:    "",
+		Path:     RequestCookiePath,
+		MaxAge:   -1,
+		Expires:  time.Unix(0, 0).UTC(),
+		HttpOnly: true,
+		Secure:   secure,
+		SameSite: http.SameSiteStrictMode,
+	})
+}
+
+func (s *Server) requestCookieID(r *http.Request) string {
+	c, err := r.Cookie(RequestCookieName)
+	if err != nil || c == nil {
+		return ""
+	}
+	id := strings.TrimSpace(c.Value)
+	if !security.SecretRegexp.MatchString(id) {
+		return ""
+	}
+	return id
+}
+
+// clientIP returns the remote host without port; it never trusts proxy headers.
+func clientIP(remoteAddr string) string {
+	if host, _, err := net.SplitHostPort(remoteAddr); err == nil {
+		return host
+	}
+	return remoteAddr
 }
 
 func (s *Server) requireSessionMiddleware(next http.Handler) http.Handler {
@@ -162,61 +219,107 @@ func (s *Server) requireCSRF(r *http.Request, sess *db.SessionInfo) bool {
 	return security.EqualConst(provided, expected)
 }
 
-func (s *Server) handleAuthExchange(w http.ResponseWriter, r *http.Request) {
-	allowed, err := s.Store.CheckAndRecordExchangeAttempt()
-	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "Error de autenticación")
-		return
+func (s *Server) accessRequestPayload(req *db.AccessRequest) map[string]any {
+	return map[string]any{
+		"status":    req.Status,
+		"code":      req.Code,
+		"expiresAt": req.ExpiresAt(),
 	}
-	if !allowed {
-		w.Header().Set("Retry-After", "60")
-		writeJSONError(w, http.StatusTooManyRequests, "Demasiados intentos. Espera un minuto.")
-		return
-	}
+}
 
-	var body struct {
-		Token string `json:"token"`
-	}
-	if status := decodeJSONBody(w, r, &body); status != 0 {
-		writeJSONError(w, status, "Solicitud inválida")
+// handleAuthRequest queues (or resumes) a browser access request awaiting terminal approval.
+func (s *Server) handleAuthRequest(w http.ResponseWriter, r *http.Request) {
+	if s.isLocalAuthMode() {
+		writeJSONError(w, http.StatusBadRequest, "El modo local no requiere aprobación")
 		return
 	}
-	if !security.SecretRegexp.MatchString(body.Token) {
-		writeJSONError(w, http.StatusUnauthorized, "Token inválido, utilizado o caducado")
-		return
-	}
-
-	sess, err := s.Store.ExchangeWithDefaultTTL(body.Token, s.Cfg.SessionTTL)
-	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "Error de autenticación")
-		return
-	}
-	if sess == nil && s.Cfg.AccessToken != "" && security.EqualConst(body.Token, s.Cfg.AccessToken) {
-		ttl := s.Cfg.SessionTTL
-		if ttl <= 0 {
-			ttl = db.PermanentSessionTTL
+	ip := clientIP(r.RemoteAddr)
+	if id := s.requestCookieID(r); id != "" {
+		if req, err := s.Store.GetAccessRequest(id); err == nil && req != nil &&
+			(req.Status == db.StatusPending || req.Status == db.StatusApproved) {
+			writeJSON(w, http.StatusOK, s.accessRequestPayload(req))
+			return
 		}
-		sess, err = s.Store.CreateSession(ttl)
+	}
+	req, err := s.Store.CreateAccessRequest(ip, r.UserAgent())
+	if errors.Is(err, db.ErrRequestAttemptLimit) {
+		w.Header().Set("Retry-After", "60")
+		writeJSONError(w, http.StatusTooManyRequests, "Demasiadas solicitudes. Espera un minuto.")
+		return
+	}
+	if errors.Is(err, db.ErrAccessRequestLimit) {
+		writeJSONError(w, http.StatusTooManyRequests, "Demasiadas solicitudes pendientes")
+		return
+	}
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "Error de autenticación")
+		return
+	}
+	s.setRequestCookie(w, r, req.ID)
+	writeJSON(w, http.StatusOK, s.accessRequestPayload(req))
+}
+
+// handleAuthRequestStatus reports the state of the request bound to this browser.
+func (s *Server) handleAuthRequestStatus(w http.ResponseWriter, r *http.Request) {
+	req, err := s.Store.GetAccessRequest(s.requestCookieID(r))
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "Error de autenticación")
+		return
+	}
+	if req == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"status": "none"})
+		return
+	}
+	writeJSON(w, http.StatusOK, s.accessRequestPayload(req))
+}
+
+// handleAuthClaim exchanges an approved request for a session cookie. Single use.
+func (s *Server) handleAuthClaim(w http.ResponseWriter, r *http.Request) {
+	id := s.requestCookieID(r)
+	sess, err := s.Store.ClaimAccessRequest(id)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "Error de autenticación")
+		return
+	}
+	if sess == nil {
+		req, err := s.Store.GetAccessRequest(id)
 		if err != nil {
 			writeJSONError(w, http.StatusInternalServerError, "Error de autenticación")
 			return
 		}
-		sess.Permanent = true
-	}
-	if sess == nil {
-		writeJSONError(w, http.StatusUnauthorized, "Token inválido, utilizado o caducado")
+		switch {
+		case req == nil:
+			writeJSONError(w, http.StatusUnauthorized, "Solicitud de acceso no encontrada")
+		case req.Status == db.StatusPending || req.Status == db.StatusApproved:
+			writeJSONError(w, http.StatusAccepted, "Aprobación pendiente")
+		case req.Status == db.StatusExpired:
+			writeJSONError(w, http.StatusGone, "La solicitud caducó")
+		case req.Status == db.StatusClaimed:
+			writeJSONError(w, http.StatusUnauthorized, "La solicitud ya fue utilizada")
+		default:
+			writeJSONError(w, http.StatusForbidden, "Solicitud denegada")
+		}
 		return
 	}
-
-	s.setSessionCookie(w, r, sess.RawSession, sess.ExpiresMs)
-	authMode := s.effectiveAuthMode()
+	s.setSessionCookie(w, r, sess.RawSession)
+	s.clearRequestCookie(w, r)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"authMode":      authMode,
-		"tokenRequired": authMode != "local",
-		"permanent":     sess.Permanent,
-		"csrf":          sess.CSRF,
-		"expiresAt":     sess.ExpiresAt,
+		"authMode": s.effectiveAuthMode(),
+		"csrf":     sess.CSRF,
 	})
+}
+
+// handleAuthRequestCancel drops the pending request bound to this browser.
+func (s *Server) handleAuthRequestCancel(w http.ResponseWriter, r *http.Request) {
+	if err := s.Store.CancelAccessRequest(s.requestCookieID(r)); errors.Is(err, db.ErrAccessRequestNotFound) {
+		writeJSONError(w, http.StatusNotFound, "Solicitud no encontrada")
+		return
+	} else if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "Error de autenticación")
+		return
+	}
+	s.clearRequestCookie(w, r)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (s *Server) handleAuthSession(w http.ResponseWriter, r *http.Request) {
@@ -226,10 +329,8 @@ func (s *Server) handleAuthSession(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"authMode":      "local",
-			"tokenRequired": false,
-			"csrf":          "",
-			"expiresAt":     "",
+			"authMode": "local",
+			"csrf":     "",
 		})
 		return
 	}
@@ -240,10 +341,8 @@ func (s *Server) handleAuthSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"authMode":      "token",
-		"tokenRequired": true,
-		"csrf":          s.Store.CSRFFromSession(sess.RawSession),
-		"expiresAt":     sess.ExpiresAt,
+		"authMode": "approval",
+		"csrf":     s.Store.CSRFFromSession(sess.RawSession),
 	})
 }
 

@@ -27,7 +27,7 @@ CGO_ENABLED=0 go test ./...
 
 ## Invariantes del proyecto
 
-Todo cambio debe preservar los contratos documentados en [docs/spec/INVARIANTS.md](docs/spec/INVARIANTS.md):
+Todo cambio debe preservar los contratos documentados en [docs/spec/invariants.md](docs/spec/invariants.md):
 
 1. **Binario único sin CGo**: no introduzcas dependencias que requieran CGo ni procesos auxiliares obligatorios en producción.
 2. **Aritmética exacta y *fail-closed***: cero punto flotante (`float64`) en cálculos de tarifas o costes; cualquier tarifa o componente no verificable debe devolverse como no estimado (`null`) con motivo explícito.
