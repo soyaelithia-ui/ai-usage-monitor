@@ -2,6 +2,8 @@
 
 ¡Gracias por tu interés en contribuir a **AI Usage Monitor**! Este documento resume cómo preparar el entorno local, qué invariantes protege el proyecto y cómo enviar cambios de forma segura.
 
+Para convenciones de archivos, mapa del repositorio y comandos de validación orientados a agentes, consulta [AGENTS.md](AGENTS.md).
+
 ## Antes de empezar
 
 - Revisa las incidencias (*issues*) y *pull requests* abiertos para evitar trabajo duplicado.
