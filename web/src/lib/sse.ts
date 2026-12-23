@@ -1,5 +1,7 @@
+import type { AuthMode } from './types';
+
 export interface StreamHandlers {
-  tokenRequired?: boolean;
+  authMode?: AuthMode;
   onStatus: (live: boolean) => void;
   onChange: () => void;
   onExpired: () => void;
@@ -31,7 +33,7 @@ export function connectTelemetryStream(handlers: StreamHandlers): () => void {
 
   es.addEventListener('expired', () => {
     if (closed) return;
-    if (handlers.tokenRequired === false) {
+    if (handlers.authMode === 'local') {
       handlers.onStatus(false);
       void verifyExpired();
       return;

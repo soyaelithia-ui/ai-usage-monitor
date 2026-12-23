@@ -28,14 +28,17 @@ CREATE TABLE IF NOT EXISTS errors(
     kind TEXT NOT NULL,
     at TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS accesses(
-    hash TEXT PRIMARY KEY,
+CREATE TABLE IF NOT EXISTS access_requests(
+    id TEXT PRIMARY KEY,
+    code TEXT NOT NULL,
+    ip TEXT NOT NULL,
+    user_agent TEXT NOT NULL,
+    created INTEGER NOT NULL,
     expires INTEGER NOT NULL,
-    used INTEGER NOT NULL DEFAULT 0,
-    reusable INTEGER NOT NULL DEFAULT 0,
-    permanent INTEGER NOT NULL DEFAULT 0,
-    session_ttl_ms INTEGER NOT NULL DEFAULT 0
+    status TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS access_requests_status ON access_requests(status, expires);
+CREATE INDEX IF NOT EXISTS access_requests_code ON access_requests(code);
 CREATE TABLE IF NOT EXISTS sessions(
     hash TEXT PRIMARY KEY,
     expires INTEGER NOT NULL,

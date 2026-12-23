@@ -1,6 +1,6 @@
 # Architecture Specification: Go + Svelte 5 Single Binary
 
-This document summarizes the implemented Go + Svelte 5 single-binary architecture of **AI Usage Monitor** and its verification baseline (see [INVARIANTS.md](./INVARIANTS.md) for inviolable guarantees).
+This document summarizes the implemented Go + Svelte 5 single-binary architecture of **AI Usage Monitor** and its verification baseline (see [invariants.md](./invariants.md) for inviolable guarantees).
 
 ---
 
@@ -66,7 +66,7 @@ web/
 internal/
   api/
     router.go             # Chi router, auth/session enforcement, static asset serving
-    auth.go               # Cookie session exchange, session check, logout, CSRF verification
+    auth.go               # Access request/claim, session check, logout, CSRF verification
     usage_handlers.go     # /api/analytics, /api/events, /api/sources, /api/discovery, /api/pricing, /api/reconciliation
     ingest_handlers.go    # /api/agents/register, /api/ingest (Bearer auth + rate declaration)
     sse.go                # /api/stream (alias /api/sse) live stream
@@ -74,13 +74,13 @@ internal/
   db/
     sqlite.go             # Pure-Go SQLite WAL setup, migrations, RateResolver wiring
     schema.go             # events, dynamic_pricing, text_measurements, cursors, errors, agents
-    auth.go               # One-time token issuance, atomic exchange, sealed sessions & revocation
+    auth.go               # Browser access requests, terminal approval claim, sealed sessions & revocation
     events.go             # Atomic event insertion, auto-pricing resolution, reconciliation storage
     queries.go            # Analytics, pagination, observed-only pricing, canonical agent filtering
   ingest/
     adapters.go           # Local specs for codex, opencode, claude, antigravity, gemini, cursor, copilot, hermes
     collector.go          # Safe O_NOFOLLOW/O_NONBLOCK JSONL reader, same-size rewrite detection, silent tokenizer fallback
-    fsguard.go            # Safe read-only opens, bounded walks, SQLite & tail signatures
+    filesystem_guard.go            # Safe read-only opens, bounded walks, SQLite & tail signatures
     sqlite_reader.go      # OpenCode SQLite reader + silent tokenizer fallback
     discovery.go          # Local technology auto-discovery & manager
   pricing/
@@ -131,7 +131,7 @@ web/
       AgentIcon.svelte    # SVG agent silhouettes
     lib/
       agents.ts           # Canonical agent ID normalization & metadata
-      viewLoader.ts       # Active-tab endpoint planner
+      view-loader.ts       # Active-tab endpoint planner
       api.ts              # Typed HTTP client
       sse.ts              # SSE subscriber
       theme.svelte.ts     # Reactive theme/mode state

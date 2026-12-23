@@ -77,20 +77,7 @@ func TestDynamicRegistrationIngestAndFiltersAPI(t *testing.T) {
 	}
 
 	// 3. Authenticate browser session and open SSE stream
-	issued, _ := store.Issue()
-	exBody, _ := json.Marshal(map[string]string{"token": issued.Token})
-	exReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/auth/exchange", bytes.NewReader(exBody))
-	exReq.Header.Set("User-Agent", "Mozilla/5.0")
-	exReq.Header.Set("Origin", "http://127.0.0.1:8080")
-	exReq.Header.Set("Content-Type", "application/json")
-	exResp, _ := http.DefaultClient.Do(exReq)
-	var sessCookie *http.Cookie
-	for _, c := range exResp.Cookies() {
-		if c.Name == SessionCookieName {
-			sessCookie = c
-		}
-	}
-	exResp.Body.Close()
+	sessCookie := approveBrowserSession(t, store, ts.URL)
 
 	sseReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/stream", nil)
 	sseReq.Header.Set("User-Agent", "Mozilla/5.0")
