@@ -633,7 +633,9 @@ func TestConfigLoadingAuthModeAndLAN(t *testing.T) {
 	}
 
 	// AuthMode normalization + non-loopback bind enables AllowLAN and LAN origins.
-	t.Setenv("USAGE_MONITOR_CONFIG", filepath.Join(t.TempDir(), "missing.json"))
+	t.Setenv("USAGE_MONITOR_CONFIG", "")
+	t.Setenv("PULSE_CONFIG", "")
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("AUTH_MODE", "no-token")
 	t.Setenv("BIND_ADDR", "0.0.0.0")
 	t.Setenv("ORIGIN", "http://192.168.1.50:8080")

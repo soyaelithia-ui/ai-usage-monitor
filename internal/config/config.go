@@ -87,7 +87,7 @@ type fileConfig struct {
 	TLSKey             string        `json:"tlsKey"`
 	AuthMode           string        `json:"authMode"`
 	AllowLAN           *bool         `json:"allowLan"`
-	GatewayPort        int           `json:"gatewayPort"`
+	GatewayPort        int           `json:"gatewayPort"` // Legacy compatibility key; accepted but unused.
 	GatewayKey         string        `json:"gatewayKey"`
 	IngestKey          string        `json:"ingestKey"`
 	DB                 string        `json:"db"`
@@ -105,23 +105,29 @@ type fileConfig struct {
 	Quotas             *QuotasConfig `json:"quotas"`
 }
 
-// ConfigPath returns the path to the optional backend.json configuration file.
+// ConfigPath returns the selected backend.json path (explicit or optional default).
 func ConfigPath() string {
+	path, _ := configPath()
+	return path
+}
+
+// configPath also identifies whether the operator selected a required file.
+func configPath() (path string, explicit bool) {
 	if p := os.Getenv("USAGE_MONITOR_CONFIG"); p != "" {
-		return p
+		return p, true
 	}
 	if p := os.Getenv("PULSE_CONFIG"); p != "" {
-		return p
+		return p, true
 	}
 	xdg := os.Getenv("XDG_CONFIG_HOME")
 	if xdg == "" {
 		home, _ := os.UserHomeDir()
 		xdg = filepath.Join(home, ".config")
 	}
-	return filepath.Join(xdg, "ai-usage-monitor", "backend.json")
+	return filepath.Join(xdg, "ai-usage-monitor", "backend.json"), false
 }
 
-// Load reads configuration from optional backend.json and environment variables.
+// Load reads configuration from backend.json (optional only at the default path) and environment variables.
 func Load() (*Config, error) {
 	return LoadWithOverrides(Overrides{})
 }
@@ -137,7 +143,7 @@ func LoadWithOverrides(ov Overrides) (*Config, error) {
 		RateLimitMax:   600,
 	}
 
-	cfgPath := ConfigPath()
+	cfgPath, explicit := configPath()
 	if raw, err := os.ReadFile(cfgPath); err == nil {
 		var fc fileConfig
 		if err := json.Unmarshal(raw, &fc); err != nil {
@@ -206,6 +212,8 @@ func LoadWithOverrides(ov Overrides) (*Config, error) {
 		if fc.Quotas != nil {
 			cfg.Quotas = normalizeQuotasConfig(*fc.Quotas)
 		}
+	} else if explicit || !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("read config file %s: %w", cfgPath, err)
 	}
 
 	if v := os.Getenv("PORT"); v != "" {
