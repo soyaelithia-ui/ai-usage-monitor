@@ -69,7 +69,7 @@ CGO_ENABLED=0 go build -o bin/ai-usage-monitor ./cmd/server
 
 ## Configuración
 
-El binario lee opcionalmente `$XDG_CONFIG_HOME/ai-usage-monitor/backend.json` (o la ruta indicada en `USAGE_MONITOR_CONFIG`) y permite sobrescribir cada opción mediante variables de entorno. Puedes partir de la plantilla [config/backend.example.json](config/backend.example.json):
+El binario lee opcionalmente `$XDG_CONFIG_HOME/ai-usage-monitor/backend.json` (o `~/.config/ai-usage-monitor/backend.json` si no se define XDG). Si se indica una ruta mediante `USAGE_MONITOR_CONFIG` (o su alias histórico `PULSE_CONFIG`, de menor prioridad), el archivo debe existir y ser legible. Solo se omite un archivo predeterminado ausente; cualquier otro error de lectura o JSON inválido se devuelve como error de configuración. Las variables de entorno sobrescriben las opciones del archivo y los flags explícitos tienen la última prioridad. Puedes partir de la plantilla [config/backend.example.json](config/backend.example.json):
 
 ```sh
 mkdir -p ~/.config/ai-usage-monitor
@@ -79,7 +79,7 @@ chmod 600 ~/.config/ai-usage-monitor/backend.json
 
 | Variable de entorno         | Clave JSON (`backend.json`) | Descripción                                                                                                               |
 | --------------------------- | --------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| `USAGE_MONITOR_CONFIG`      | —                           | Ruta al archivo JSON de configuración (por defecto `$XDG_CONFIG_HOME/ai-usage-monitor/backend.json`).                     |
+| `USAGE_MONITOR_CONFIG`      | —                           | Ruta obligatoria si se indica explícitamente; alias histórico `PULSE_CONFIG` (menor prioridad). |
 | `PORT`                      | `backendPort`               | Puerto HTTP de escucha (por defecto `8080`).                                                                              |
 | `BIND_ADDR`                 | `bindAddr`                  | Dirección IP de escucha (por defecto `127.0.0.1`; cualquier IP no-loopback activa automáticamente `ALLOW_LAN`).           |
 | `LAN_LISTEN_ADDR` | `lanListenAddr` | Listener HTTPS opcional para LAN (por ejemplo `0.0.0.0:8443`), con ingesta restringida al listener principal. |
@@ -110,6 +110,8 @@ chmod 600 ~/.config/ai-usage-monitor/backend.json
 | `RATE_LIMIT_MAX`            | —                           | Límite global de peticiones por minuto (por defecto `600`).                                                               |
 
 > [!NOTE]
+> La clave JSON histórica `gatewayPort` sigue aceptando un entero por compatibilidad, pero no configura ningún listener. Usa `backendPort` para el puerto principal o `lanListenAddr` para el listener HTTPS opcional. No se elimina la clave porque no se ha confirmado el uso de archivos de configuración externos.
+>
 > Si `INGEST_KEY` no está configurado, el binario genera en memoria un secreto efímero de 256 bits y mantiene cerrados los endpoints de ingesta HTTP hasta que configures una clave explícita.
 
 ### Aprobación de acceso en la terminal
