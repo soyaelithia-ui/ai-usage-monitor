@@ -3,6 +3,7 @@ package ingest
 import (
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -158,5 +159,95 @@ func TestParseAgyGenMetadataRejectsMalformed(t *testing.T) {
 	}
 	if _, ok := parseAgyStepTimestamp([]byte{0xff}); ok {
 		t.Fatal("malformed step metadata must not decode")
+	}
+}
+
+func antigravityBatchReader(t *testing.T, count int) (*AntigravityReader, string) {
+	t.Helper()
+	dir := t.TempDir()
+	now := time.Now().Add(-time.Hour)
+	store, err := db.Open(filepath.Join(dir, "mon.db"), "", func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+	if err := os.Mkdir(filepath.Join(dir, "conversations"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "conversations", "batch.db")
+	src, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	if _, err := src.Exec(`CREATE TABLE gen_metadata(idx INTEGER PRIMARY KEY, data BLOB);
+		CREATE TABLE steps(idx INTEGER PRIMARY KEY, metadata BLOB)`); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := src.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	for i := 0; i < count; i++ {
+		usage := pbTestMsg(pbTestVarintField(2, 10), pbTestVarintField(3, 2),
+			pbTestBytesField(7, []byte(fmt.Sprintf("response-%d", i))))
+		inner := pbTestMsg(pbTestBytesField(17, pbTestMsg(pbTestBytesField(2, usage))),
+			pbTestBytesField(19, []byte("gemini-4-hydrogen-tiered-high")))
+		if _, err := tx.Exec(`INSERT INTO gen_metadata VALUES (?, ?)`, i, pbTestBytesField(1, inner)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	reader := NewAntigravityReader(store, dir, nil)
+	t.Cleanup(reader.Stop)
+	return reader, path
+}
+
+func TestAntigravityDrainsUnchangedSource(t *testing.T) {
+	for _, count := range []int{201, 400, 401} {
+		t.Run(fmt.Sprint(count), func(t *testing.T) {
+			r, path := antigravityBatchReader(t, count)
+			for offset := 0; offset <= count; offset += antigravityBatchLimit {
+				r.scanPending = false
+				n, changed := r.scanFile(path, r.store.NowFn())
+				want := min(antigravityBatchLimit, count-offset)
+				if r.scanPending != (want == antigravityBatchLimit) {
+					t.Fatalf("at %d: pending follow-up = %t", offset, r.scanPending)
+				}
+				if n != want || changed != (want > 0) {
+					t.Fatalf("at %d: read %d, changed %t, want %d rows", offset, n, changed, want)
+				}
+			}
+			if r.sigCache[path] == "" {
+				t.Fatal("missing signature after last batch")
+			}
+			if n, changed := r.scanFile(path, r.store.NowFn()); n != 0 || changed {
+				t.Fatalf("idle scan read %d, changed %t", n, changed)
+			}
+			var got int
+			if err := r.store.SQL.QueryRow("SELECT COUNT(*) FROM events").Scan(&got); err != nil || got != count {
+				t.Fatalf("stored %d events, want %d: %v", got, count, err)
+			}
+		})
+	}
+}
+
+func TestAntigravityRetriesFailedCursorWrite(t *testing.T) {
+	r, path := antigravityBatchReader(t, 1)
+	if _, err := r.store.SQL.Exec(`CREATE TRIGGER fail_cursor BEFORE INSERT ON cursors
+		BEGIN SELECT RAISE(FAIL, 'cursor unavailable'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if n, changed := r.scanFile(path, r.store.NowFn()); n != 1 || !changed {
+		t.Fatalf("first scan read %d, changed %t", n, changed)
+	}
+	if _, err := r.store.SQL.Exec("DROP TRIGGER fail_cursor"); err != nil {
+		t.Fatal(err)
+	}
+	if n, changed := r.scanFile(path, r.store.NowFn()); n != 1 || changed {
+		t.Fatalf("retry read %d, changed %t", n, changed)
 	}
 }
