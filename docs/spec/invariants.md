@@ -221,6 +221,7 @@ On coarse-clock filesystems (or high-throughput containerized environments), an 
 - The parser's byte offset counter must increment across blank lines:
   $$\text{byteOffset} \mathrel{+}= \text{Buffer.byteLength}(\text{line}) + 1$$
 - Skipping this increment causes all subsequent error locations and cursor resume offsets to drift.
+- An incomplete JSONL line stays at its starting offset until its newline arrives. If a full 16 MiB chunk contains no newline, the collector records `oversized_or_partial_record` at that offset and persists its progress through the oversized line. After a restart it still skips through the first newline, then resumes with the next record.
 
 ### 3.4 Pre-Validation of Epoch-MS Timestamps
 

@@ -403,3 +403,79 @@ func itoa64(v int64) string {
 	}
 	return string(buf[i:])
 }
+
+func TestCollectorResumesAfterOversizedLine(t *testing.T) {
+	const record = `{"type":"token_usage_record","timestamp":"2026-11-18T00:01:00.000Z","payload":{"response_id":"valid","session_id":"s1","turn_id":"t1","usage":{"input_tokens":100,"output_tokens":20,"cached_input_tokens":0,"cache_write_input_tokens":0}}}`
+	// The tail of the oversized line would itself parse as a valid event.
+	tail := strings.Replace(record, "valid", "discard", 1) + "\n"
+	for _, mode := range []string{"complete", "restart before newline", "ordinary partial"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			now := time.Date(2026, 11, 18, 0, 0, 0, 0, time.UTC)
+			store, err := db.Open(filepath.Join(dir, "mon.db"), "", func() time.Time { return now })
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			collector := func() *Collector {
+				t.Helper()
+				c, err := NewCollector(store, dir, CodexSpec(), nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return c
+			}
+			path := filepath.Join(dir, "events.jsonl")
+			f, err := os.Create(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			write := func(s string) {
+				t.Helper()
+				if _, err := f.WriteString(s); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			c := collector()
+			wantErrors := 1
+			if mode == "ordinary partial" {
+				wantErrors = 0
+				write(record)
+				if c.Scan() {
+					t.Fatal("ingested an incomplete line")
+				}
+				write("\n")
+			} else {
+				write(strings.Repeat("x", MaxChunkBytes))
+				if mode == "restart before newline" {
+					c.Scan()
+					write("more")
+					c.Scan()
+					c = collector()
+				}
+				write(tail)
+				write(record + "\n")
+			}
+
+			// Drain the file without any further writes.
+			c.Scan()
+			c.Scan()
+			if c.Scan() || collector().Scan() {
+				t.Fatal("unexpected event after rescan or restart")
+			}
+			var count int
+			if err := store.SQL.QueryRow("SELECT COUNT(*) FROM events").Scan(&count); err != nil || count != 1 {
+				t.Fatalf("events = %d, want 1 (err=%v)", count, err)
+			}
+			var id string
+			if err := store.SQL.QueryRow("SELECT json_extract(data, '$.responseId') FROM events").Scan(&id); err != nil || id != "valid" {
+				t.Fatalf("response id = %q, want valid (err=%v)", id, err)
+			}
+			if err := store.SQL.QueryRow("SELECT COUNT(*) FROM errors WHERE kind='oversized_or_partial_record'").Scan(&count); err != nil || count != wantErrors {
+				t.Fatalf("oversized errors = %d, want %d (err=%v)", count, wantErrors, err)
+			}
+		})
+	}
+}
