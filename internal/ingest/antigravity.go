@@ -421,11 +421,12 @@ func (r *AntigravityReader) scanFile(path string, now time.Time) (int, bool) {
 	}
 
 	r.mu.Lock()
-	prevKey := r.sigCache[path]
-	r.mu.Unlock()
-	if prevKey == sig.Key {
+	if r.sigCache[path] == sig.Key {
+		r.mu.Unlock()
 		return 0, false
 	}
+	delete(r.sigCache, path)
+	r.mu.Unlock()
 
 	absPath, err := filepath.Abs(path)
 	if err != nil {
@@ -441,8 +442,15 @@ func (r *AntigravityReader) scanFile(path string, now time.Time) (int, bool) {
 
 	cur := sqliteCursor{At: -1}
 	var curRaw string
-	if r.store.SQL.QueryRow(`SELECT data FROM cursors WHERE path=?`, path).Scan(&curRaw) == nil && curRaw != "" {
-		_ = json.Unmarshal([]byte(curRaw), &cur)
+	err = r.store.SQL.QueryRow(`SELECT data FROM cursors WHERE path=?`, path).Scan(&curRaw)
+	if err != nil && err != sql.ErrNoRows {
+		r.store.RecordError("antigravity_scan_failed", path)
+		return 0, false
+	}
+	if curRaw != "" && json.Unmarshal([]byte(curRaw), &cur) != nil {
+		// Replay from the start rather than relying on a partial cursor.
+		r.store.RecordError("antigravity_scan_failed", path)
+		cur = sqliteCursor{At: -1}
 	}
 	inodeStr := strconv.FormatUint(sig.Inode, 10)
 	if cur.Inode != inodeStr {
@@ -472,7 +480,8 @@ func (r *AntigravityReader) scanFile(path string, now time.Time) (int, bool) {
 		var idx int64
 		var blob []byte
 		if err := rows.Scan(&idx, &blob); err != nil {
-			continue
+			r.store.RecordError("antigravity_scan_failed", path)
+			return rowCount, changed
 		}
 		rowCount++
 		lastIdx = idx
@@ -527,20 +536,34 @@ func (r *AntigravityReader) scanFile(path string, now time.Time) (int, bool) {
 			changed = true
 		}
 	}
-	_ = rows.Err()
+	if err := rows.Err(); err != nil {
+		r.store.RecordError("antigravity_scan_failed", path)
+		return rowCount, changed
+	}
 
 	if rowCount > 0 {
 		cur.At = lastIdx
-		if curBytes, err := json.Marshal(cur); err == nil {
-			_, _ = r.store.SQL.Exec(
+		curBytes, err := json.Marshal(cur)
+		if err == nil {
+			_, err = r.store.SQL.Exec(
 				`INSERT INTO cursors(path, data) VALUES (?, ?) ON CONFLICT(path) DO UPDATE SET data=excluded.data`,
 				path, string(curBytes),
 			)
 		}
+		if err != nil {
+			r.store.RecordError("antigravity_scan_failed", path)
+			return rowCount, changed
+		}
 	}
 
 	r.mu.Lock()
-	r.sigCache[path] = sig.Key
+	// A full batch may have a tail even when the file never changes again.
+	// Let Scan coalesce follow-ups across files, one batch per file per pass.
+	if rowCount == antigravityBatchLimit {
+		r.scanPending = true
+	} else {
+		r.sigCache[path] = sig.Key
+	}
 	r.mu.Unlock()
 	return rowCount, changed
 }

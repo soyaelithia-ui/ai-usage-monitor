@@ -245,6 +245,10 @@ Errors encountered during log normalization must be classified with specific mac
    - $T_{\text{reasoning}} \le T_{\text{out}}$
    - Violations must throw `invalid_breakdown`.
 
+### 3.6 Antigravity Batch Progress
+
+Each scan reads at most 200 generations per conversation database. A full batch schedules another pass after the cursor is saved, even if the source stays unchanged. Only a shorter batch, including an empty one, confirms that the reader has caught up. A failed row scan or cursor write leaves the source eligible for retry.
+
 ---
 
 ## 4. Frontend UX, Typography & Accessibility Standards
