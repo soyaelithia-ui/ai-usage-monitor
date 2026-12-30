@@ -31,11 +31,12 @@ const (
 )
 
 type jsonlCursor struct {
-	Offset       int64  `json:"offset"`
-	Inode        string `json:"inode"`
-	Sig          string `json:"sig"`
-	MtimeNs      int64  `json:"mtimeNs"`
-	ObservedSize int64  `json:"observedSize"`
+	Offset            int64  `json:"offset"`
+	Inode             string `json:"inode"`
+	Sig               string `json:"sig"`
+	MtimeNs           int64  `json:"mtimeNs"`
+	ObservedSize      int64  `json:"observedSize"`
+	SkippingOversized bool   `json:"skippingOversized,omitempty"`
 }
 
 // CollectorStatus describes the current state of a reader.
@@ -432,13 +433,19 @@ func (c *Collector) readFile(path, sig string) bool {
 	}
 	buf = buf[:n]
 
-	end := bytes.LastIndexByte(buf, '\n')
-	if end < 0 {
-		if n == MaxChunkBytes {
+	var lines [][]byte
+	if end := bytes.LastIndexByte(buf, '\n'); end >= 0 {
+		lines = bytes.Split(buf[:end], []byte{'\n'})
+	} else if n == MaxChunkBytes || cur.SkippingOversized {
+		// Persist progress even before the newline so a restart cannot parse
+		// the tail of an oversized record as a new event.
+		if !cur.SkippingOversized {
 			c.scanFailed = true
 			c.store.RecordError("oversized_or_partial_record", fmt.Sprintf("%s:%d", path, cur.Offset))
-			return false
+			cur.SkippingOversized = true
 		}
+		cur.Offset += int64(n)
+	} else {
 		c.fileSig[path] = sig
 		c.fileContent[path] = contentSig
 		delete(c.fileDraining, path)
@@ -447,13 +454,15 @@ func (c *Collector) readFile(path, sig string) bool {
 
 	activationMs := c.store.ActivationTime().UnixMilli()
 	changed := false
-	byteOffset := cur.Offset
 
-	lines := bytes.Split(buf[:end], []byte{'\n'})
 	for _, lineBytes := range lines {
-		lineLen := int64(len(lineBytes))
+		byteOffset := cur.Offset
+		cur.Offset += int64(len(lineBytes)) + 1
+		if cur.SkippingOversized {
+			cur.SkippingOversized = false
+			continue
+		}
 		if len(bytes.TrimSpace(lineBytes)) == 0 {
-			byteOffset += lineLen + 1
 			continue
 		}
 
@@ -466,16 +475,13 @@ func (c *Collector) readFile(path, sig string) bool {
 				}
 			}
 			if !matched {
-				byteOffset += lineLen + 1
 				continue
 			}
 		}
 
 		c.processLine(path, lineBytes, byteOffset, activationMs, &changed)
-		byteOffset += lineLen + 1
 	}
 
-	cur.Offset += int64(end) + 1
 	cur.Sig = offsetSignature(f, cur.Offset)
 	cur.MtimeNs = mtimeNs
 	cur.ObservedSize = st.Size()
