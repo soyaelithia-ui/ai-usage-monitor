@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"regexp"
+	"sort"
 	"strings"
 
 	"github.com/soyaelithia-ui/ai-usage-monitor/internal/db"
@@ -45,18 +46,19 @@ func numOrStr(v any) (string, bool) {
 	}
 }
 
-func validateAndSaveSingleRate(store *db.Store, model string, rawEntry any, defaultProvider string) error {
+func parseSingleRate(model string, rawEntry any, defaultProvider string) (db.RateUpdate, error) {
+	model = strings.TrimSpace(model)
 	if model == "" || len(model) > 128 || model == "__proto__" || model == "constructor" || model == "prototype" {
-		return errors.New("invalid model key")
+		return db.RateUpdate{}, errors.New("invalid model key")
 	}
 	entry, ok := rawEntry.(map[string]any)
 	if !ok {
-		return errors.New("invalid rate entry")
+		return db.RateUpdate{}, errors.New("invalid rate entry")
 	}
 	inStr, okIn := numOrStr(entry["input"])
 	outStr, okOut := numOrStr(entry["output"])
 	if !okIn || !okOut || !security.ValidRate(inStr) || !security.ValidRate(outStr) {
-		return errors.New("invalid input/output rate")
+		return db.RateUpdate{}, errors.New("invalid input/output rate")
 	}
 
 	cachedStr := ""
@@ -64,7 +66,7 @@ func validateAndSaveSingleRate(store *db.Store, model string, rawEntry any, defa
 		var okC bool
 		cachedStr, okC = numOrStr(entry["cached"])
 		if !okC || !security.ValidRate(cachedStr) {
-			return errors.New("invalid cached rate")
+			return db.RateUpdate{}, errors.New("invalid cached rate")
 		}
 	}
 
@@ -73,7 +75,7 @@ func validateAndSaveSingleRate(store *db.Store, model string, rawEntry any, defa
 		var okCW bool
 		cwStr, okCW = numOrStr(v)
 		if !okCW || !security.ValidRate(cwStr) {
-			return errors.New("invalid cacheWrite rate")
+			return db.RateUpdate{}, errors.New("invalid cacheWrite rate")
 		}
 	}
 
@@ -82,7 +84,7 @@ func validateAndSaveSingleRate(store *db.Store, model string, rawEntry any, defa
 		var okCW12 bool
 		cw12Str, okCW12 = numOrStr(v)
 		if !okCW12 || !security.ValidRate(cw12Str) {
-			return errors.New("invalid cacheWrite12h rate")
+			return db.RateUpdate{}, errors.New("invalid cacheWrite12h rate")
 		}
 	}
 
@@ -90,7 +92,7 @@ func validateAndSaveSingleRate(store *db.Store, model string, rawEntry any, defa
 	if pStr, ok := entry["provider"].(string); ok && strings.TrimSpace(pStr) != "" {
 		prov = strings.TrimSpace(pStr)
 	}
-	return store.UpsertDynamicPricing(model, pricing.ModelRate{
+	return db.RateUpdate{Model: model, Rate: pricing.ModelRate{
 		Provider:      prov,
 		Input:         inStr,
 		Cached:        cachedStr,
@@ -98,28 +100,34 @@ func validateAndSaveSingleRate(store *db.Store, model string, rawEntry any, defa
 		CacheWrite:    cwStr,
 		CacheWrite12h: cw12Str,
 		Source:        "agent",
-	})
+	}}, nil
 }
 
-func validateAndSaveRates(store *db.Store, rawRates any, defaultProvider string) error {
+// Parse every declaration before writing anything. Reject batches larger than
+// the existing 32-entry limit instead of silently applying an arbitrary subset.
+func parseRates(rawRates any, defaultProvider string) ([]db.RateUpdate, error) {
 	if rawRates == nil {
-		return nil
+		return nil, nil
 	}
 	ratesMap, ok := rawRates.(map[string]any)
-	if !ok {
-		return errors.New("invalid rates object")
+	if !ok || len(ratesMap) > 32 {
+		return nil, errors.New("invalid rates object")
 	}
-	count := 0
-	for model, rawEntry := range ratesMap {
-		if count >= 32 {
-			break
-		}
-		count++
-		if err := validateAndSaveSingleRate(store, model, rawEntry, defaultProvider); err != nil {
-			return err
-		}
+	keys := make([]string, 0, len(ratesMap))
+	for model := range ratesMap {
+		keys = append(keys, model)
 	}
-	return nil
+	sort.Strings(keys)
+
+	updates := make([]db.RateUpdate, 0, len(keys))
+	for _, model := range keys {
+		update, err := parseSingleRate(model, ratesMap[model], defaultProvider)
+		if err != nil {
+			return nil, err
+		}
+		updates = append(updates, update)
+	}
+	return updates, nil
 }
 
 func firstNonNil(a, b any) any {
@@ -152,6 +160,7 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	schema, _ := body["schema"].(string)
 	sourceRaw, _ := body["source"].(string)
 	var rawEv pricing.RawEvent
+	var agent *db.DynamicAgent
 
 	if schema == "usage-monitor.usage.v1" || sourceRaw == "antigravity" {
 		if schema != "usage-monitor.usage.v1" || body["semantics"] != "input_includes_cache;output_includes_reasoning" {
@@ -220,7 +229,7 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 					cfg = map[string]any{"iconUrl": cleanIcon}
 				}
 			}
-			if err := s.Store.UpsertDynamicAgent(db.DynamicAgent{
+			agent = &db.DynamicAgent{
 				ID:       sourceID,
 				Name:     agentName,
 				Reader:   "contract",
@@ -228,21 +237,6 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 				Tone:     tone,
 				Symbol:   symbol,
 				Config:   cfg,
-			}); err != nil {
-				writeJSONError(w, http.StatusUnprocessableEntity, "Métricas o semántica no verificables")
-				return
-			}
-		}
-
-		// Allow any authenticated agent (built-in or dynamic) to declare verified rates for new models.
-		if err := validateAndSaveRates(s.Store, body["rates"], provider); err != nil {
-			writeJSONError(w, http.StatusUnprocessableEntity, "Tarifas declaradas inválidas")
-			return
-		}
-		if body["rate"] != nil {
-			if err := validateAndSaveSingleRate(s.Store, model, body["rate"], provider); err != nil {
-				writeJSONError(w, http.StatusUnprocessableEntity, "Tarifas declaradas inválidas")
-				return
 			}
 		}
 
@@ -253,18 +247,6 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 		}
 		rawEv = ev
 	} else {
-		model, _ := body["model"].(string)
-		provider, _ := body["provider"].(string)
-		if err := validateAndSaveRates(s.Store, body["rates"], provider); err != nil {
-			writeJSONError(w, http.StatusUnprocessableEntity, "Tarifas declaradas inválidas")
-			return
-		}
-		if body["rate"] != nil && strings.TrimSpace(model) != "" {
-			if err := validateAndSaveSingleRate(s.Store, model, body["rate"], provider); err != nil {
-				writeJSONError(w, http.StatusUnprocessableEntity, "Tarifas declaradas inválidas")
-				return
-			}
-		}
 		ev, err := rawEventFromMap(body, sourceRaw, "", "")
 		if err != nil {
 			writeJSONError(w, http.StatusUnprocessableEntity, "Métricas o semántica no verificables")
@@ -273,7 +255,27 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 		rawEv = ev
 	}
 
-	result, err := s.Store.InsertEvent(rawEv)
+	// Accept both declaration forms; inline rate wins for the same model.
+	model, _ := body["model"].(string)
+	provider, _ := body["provider"].(string)
+	rates, ratesErr := parseRates(body["rates"], provider)
+	if ratesErr == nil && body["rate"] != nil && strings.TrimSpace(model) != "" {
+		var rate db.RateUpdate
+		rate, ratesErr = parseSingleRate(model, body["rate"], provider)
+		if ratesErr == nil {
+			rates = append(rates, rate)
+		}
+	}
+	if ratesErr != nil {
+		writeJSONError(w, http.StatusUnprocessableEntity, "Tarifas declaradas inválidas")
+		return
+	}
+
+	result, err := s.Store.InsertEventWithMetadata(rawEv, agent, rates)
+	if errors.Is(err, db.ErrDynamicPricingUpdate) {
+		writeJSONError(w, http.StatusUnprocessableEntity, "Tarifas declaradas inválidas")
+		return
+	}
 	if err != nil {
 		writeJSONError(w, http.StatusUnprocessableEntity, "Métricas o semántica no verificables")
 		return
@@ -455,12 +457,13 @@ func (s *Server) handleAgentRegister(w http.ResponseWriter, r *http.Request) {
 		safeConfig["iconUrl"] = cleanIcon
 	}
 
-	if err := validateAndSaveRates(s.Store, body["rates"], provider); err != nil {
+	rates, err := parseRates(body["rates"], provider)
+	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, "Tarifas inválidas")
 		return
 	}
 
-	if err := s.Store.UpsertDynamicAgent(db.DynamicAgent{
+	err = s.Store.RegisterAgentWithRates(db.DynamicAgent{
 		ID:       id,
 		Name:     name,
 		Reader:   reader,
@@ -468,7 +471,12 @@ func (s *Server) handleAgentRegister(w http.ResponseWriter, r *http.Request) {
 		Tone:     tone,
 		Symbol:   symbol,
 		Config:   safeConfig,
-	}); err != nil {
+	}, rates)
+	if errors.Is(err, db.ErrDynamicPricingUpdate) {
+		writeJSONError(w, http.StatusBadRequest, "Tarifas inválidas")
+		return
+	}
+	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, "Datos de registro inválidos")
 		return
 	}
