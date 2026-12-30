@@ -194,6 +194,13 @@ When rate conditions are ambiguous or unverified, the pricing engine must **fail
 
 The event collector and source adapters must ingest telemetry passively from external agent-owned processes without corrupting cursors, dropping events, or interfering with file locks.
 
+### 3.0 Atomic Contract Ingestion
+
+- Validate all declared rates (up to 32 entries in the rates map) and normalize an event before committing its agent metadata, declared rates, and usage row in a single SQLite transaction.
+- Rejected requests leave existing agents and pricing unchanged. A conflicting event may retain its reconciliation observation and conflict diagnostic, but not its proposed metadata or rates.
+- An accepted duplicate may update declarations, but must not add another event or reprice historical usage. A new event uses the rates committed with it.
+- Agent registration uses the same atomic rate-declaration guarantee. Unverified optional resolver results never replace concurrently registered agent rates.
+
 ### 3.1 Same-Size Log Rewrite Detection
 
 On coarse-clock filesystems (or high-throughput containerized environments), an agent file rewrite can occur within the same millisecond or with the exact same byte length, leaving `inode`, `size`, and filesystem timestamps (`mtime`/`ctime`) unchanged.
